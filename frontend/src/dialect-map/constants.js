@@ -27,12 +27,31 @@ export const BLEND_LABELS = {
     'pass-through': '穿透',
 };
 
+const LABEL_BASE = { center: -1.9, width: 1.3, spread: false, halo: null, minZoom: -9, maxZoom: 9 };
+
+/**
+ * Default label class styles (the server keeps the shared copy). `size` is the
+ * nominal z0 size (used for spread letter spacing); on-screen font size is
+ * minPx + (maxPx - minPx) * (1 + tanh((log2(zoom) - center) / width)) / 2.
+ */
 export const LABEL_CLASSES = {
-    // Sizes are z0 pixels (XCF font sizes x4).
-    major: { name: '片區大字', size: 300, weight: 900 },
-    county: { name: '縣/區/大鎮', size: 120, weight: 700 },
-    town: { name: '鎮/村', size: 60, weight: 700 },
-    note: { name: '來源註', size: 40, weight: 700 },
+    major: { ...LABEL_BASE, name: '片區大字', size: 300, weight: 900, minPx: 8, maxPx: 150, priority: 40, spread: true },
+    county: { ...LABEL_BASE, name: '縣/區/大鎮', size: 120, weight: 700, minPx: 4, maxPx: 60, priority: 30 },
+    town: { ...LABEL_BASE, name: '鎮/村', size: 60, weight: 700, minPx: 3, maxPx: 30, priority: 20 },
+    note: { ...LABEL_BASE, name: '來源註', size: 40, weight: 700, minPx: 2, maxPx: 20, priority: 10 },
+};
+
+export const NOTE_KINDS = {
+    reference: { name: '參考資料', short: '書', color: '#2563eb' },
+    todo: { name: '待調查', short: '查', color: '#d97706' },
+    dispute: { name: '有爭議', short: '爭', color: '#D32913' },
+    note: { name: '備註', short: '註', color: '#6b7280' },
+};
+
+export const NOTE_STATUSES = {
+    open: '待查',
+    verified: '已核實',
+    resolved: '已解決',
 };
 
 export const KIND_LABELS = {

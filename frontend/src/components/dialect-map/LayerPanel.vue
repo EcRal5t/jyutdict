@@ -9,7 +9,8 @@ const props = defineProps({
     editMask: { type: Boolean, default: false },
     localHidden: { type: Object, required: true },
 });
-const emit = defineEmits(['select', 'toggle-local', 'lock', 'unlock', 'force', 'create', 'update', 'move', 'delete', 'edit-mask', 'commit']);
+const emit = defineEmits(['select', 'toggle-local', 'lock', 'unlock', 'force', 'create', 'update', 'move', 'delete', 'edit-mask', 'commit',
+    'duplicate', 'merge-down', 'close-gaps']);
 
 const collapsed = ref({});
 
@@ -39,7 +40,17 @@ function isMine(layer) {
 const form = ref({});
 watch(active, (layer) => {
     form.value = layer
-        ? { name: layer.name, opacity: Math.round(layer.opacity * 100), blend_mode: layer.blend_mode, note: layer.note || '', parent_id: layer.parent_id || 0 }
+        ? {
+            name: layer.name,
+            opacity: Math.round(layer.opacity * 100),
+            blend_mode: layer.blend_mode,
+            note: layer.note || '',
+            parent_id: layer.parent_id || 0,
+            hatch: !!layer.style?.hatch,
+            angle: layer.style?.hatch?.angle ?? 45,
+            spacing: layer.style?.hatch?.spacing ?? 8,
+            width: layer.style?.hatch?.width ?? 2,
+        }
         : {};
 }, { immediate: true, deep: true });
 
@@ -79,6 +90,28 @@ function saveField(field) {
     else if (field === 'parent_id') emit('move', a, { parent_id: Number(f.parent_id) || null, index: null });
     else emit('update', a, { [field]: f[field] });
 }
+
+function saveHatch() {
+    const a = active.value;
+    const f = form.value;
+    if (!a) return;
+    emit('update', a, { style: f.hatch ? { hatch: { angle: Number(f.angle), spacing: Number(f.spacing), width: Number(f.width) } } : null });
+}
+
+/** The sibling directly below (merge target). */
+const below = computed(() => {
+    const a = active.value;
+    if (!a || !['paint', 'doubt'].includes(a.kind)) return null;
+    const sib = Object.values(props.state.layers)
+        .filter((l) => (l.parent_id || null) === (a.parent_id || null))
+        .sort((x, y) => x.position - y.position || x.id - y.id);
+    const i = sib.findIndex((l) => l.id === a.id);
+    const b = i > 0 ? sib[i - 1] : null;
+    return b && b.kind === a.kind ? b : null;
+});
+
+const gapRadius = ref(6);
+const gapGain = ref(3);
 
 const commitMsg = ref('');
 function commit(important) {
@@ -144,6 +177,9 @@ function commit(important) {
                     <button type="button" class="px-2 py-1 text-xs border border-gray-400" @click="emit('move', active, { delta: -1 })" title="下移">↓</button>
                     <button type="button" class="px-2 py-1 text-xs border border-gray-400 hover:border-accent hover:text-accent" @click="emit('delete', active)">刪除</button>
                 </template>
+                <button v-if="active.kind !== 'group'" type="button" class="px-2 py-1 text-xs border border-gray-400" title="在上方建立一份完全相同的圖層" @click="emit('duplicate', active)">複製</button>
+                <button v-if="isMine(active) && below" type="button" class="px-2 py-1 text-xs border border-gray-400"
+                    :title="`把此圖層畫進下方的「${below.name}」，然後刪除此圖層`" @click="emit('merge-down', active, below)">向下合併</button>
             </div>
             <fieldset :disabled="!isMine(active)" class="space-y-2 disabled:opacity-60">
                 <label class="block">
@@ -185,6 +221,26 @@ function commit(important) {
                         <button type="button" class="px-2 py-1 text-xs border border-gray-400" @click="emit('update', active, { has_mask: true, mask_default: 1 })">加白蒙版（全顯示）</button>
                         <button type="button" class="px-2 py-1 text-xs border border-gray-400" @click="emit('update', active, { has_mask: true, mask_default: 0 })">加黑蒙版（全隱藏）</button>
                     </template>
+                </div>
+                <div v-if="['paint', 'doubt'].includes(active.kind)" class="space-y-1 border-l-2 border-gray-200 dark:border-slate-700 pl-2">
+                    <label class="flex items-center gap-1 text-xs">
+                        <input v-model="form.hatch" type="checkbox" @change="saveHatch" />
+                        斜線紋理（只露出斜線部分；間隔按螢幕像素）
+                    </label>
+                    <div v-if="form.hatch" class="grid grid-cols-3 gap-1 text-xs">
+                        <label>角度<input v-model.number="form.angle" type="number" min="0" max="180" step="5" class="w-full px-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800" @change="saveHatch" /></label>
+                        <label>間隔<input v-model.number="form.spacing" type="number" min="2" max="200" step="1" class="w-full px-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800" @change="saveHatch" /></label>
+                        <label>線寬<input v-model.number="form.width" type="number" min="0.5" max="100" step="0.5" class="w-full px-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800" @change="saveHatch" /></label>
+                    </div>
+                    <details class="text-xs">
+                        <summary class="cursor-pointer text-gray-500">閉合間隙（把已畫成斜線的像素填滿成片）</summary>
+                        <div class="flex gap-1 items-center mt-1 flex-wrap">
+                            <label>半徑<input v-model.number="gapRadius" type="number" min="1" max="64" class="w-14 px-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800" /></label>
+                            <label>增益<input v-model.number="gapGain" type="number" min="1" max="20" step="0.5" class="w-14 px-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800" /></label>
+                            <button type="button" class="px-2 py-0.5 border border-gray-400" @click="emit('close-gaps', active, gapRadius, gapGain)">執行</button>
+                        </div>
+                        <p class="text-gray-500 mt-1">半徑約為斜線間空隙的一半（畫布像素）；可用 Ctrl+Z 撤銷。</p>
+                    </details>
                 </div>
                 <label class="block">
                     <span class="text-xs text-gray-500">備註（資料來源、待查事項）</span>

@@ -28,6 +28,24 @@ export class Compositor {
         this.cache = new Map();
         this.pool = [];
         this.doubtTile = null;
+        // Screen px → tile px for hatch spacing, per display level (see setHatchScale).
+        this.hatchBase = 1;
+        this.hatchZ0 = 1;
+    }
+
+    /**
+     * Hatch spacing is fixed in screen px. Tiles at z ≥ 1 are shown at roughly
+     * 1:1, z0 tiles may be magnified, so z0 gets its own factor.
+     */
+    setHatchScale(base, z0) {
+        if (base === this.hatchBase && z0 === this.hatchZ0) return false;
+        const z0Only = base === this.hatchBase;
+        this.hatchBase = base;
+        this.hatchZ0 = z0;
+        for (const [key, c] of this.cache) {
+            if (!z0Only || key.startsWith('0/')) c.valid = false;
+        }
+        return true;
     }
 
     invalidate(z, x, y) {
@@ -116,12 +134,14 @@ export class Compositor {
                 continue;
             }
             if (t.state === 'empty') continue;
-            if (!layer.has_mask && layer.kind !== 'doubt') {
+            const hatch = layer.style && layer.style.hatch;
+            if (!layer.has_mask && layer.kind !== 'doubt' && !hatch) {
                 this.blit(ctx, t.src, layer);
                 continue;
             }
             const [tc, tctx] = this.temp(depth + 1);
             tctx.drawImage(t.src, 0, 0);
+            if (hatch) this.drawHatch(tctx, hatch, z, x, y);
             if (layer.kind === 'doubt') this.drawDoubt(tctx, z, x, y);
             const ok = this.applyMask(tctx, layer, z, x, y);
             if (ok === null) continue;
@@ -149,6 +169,47 @@ export class Compositor {
         ctx.drawImage(src, 0, 0);
         ctx.globalAlpha = 1;
         ctx.globalCompositeOperation = 'source-over';
+    }
+
+    /** Keep only diagonal stripes of the tile's pixels, continuous across tiles. */
+    drawHatch(tctx, hatch, z, x, y) {
+        const k = z === 0 ? this.hatchZ0 : this.hatchBase;
+        const spacing = Math.max(1.5, hatch.spacing * k);
+        const width = Math.min(spacing, Math.max(0.5, hatch.width * k));
+        const a = (hatch.angle * Math.PI) / 180;
+        // Line direction (screen y points down) and its normal.
+        const dx = Math.cos(a);
+        const dy = -Math.sin(a);
+        const nx = -dy;
+        const ny = dx;
+        const gx = x * TILE;
+        const gy = y * TILE;
+        const ds = [[0, 0], [TILE, 0], [0, TILE], [TILE, TILE]].map(([u, v]) => (gx + u) * nx + (gy + v) * ny);
+        const d0 = Math.floor(Math.min(...ds) / spacing) - 1;
+        const d1 = Math.ceil(Math.max(...ds) / spacing) + 1;
+        const cx = gx + TILE / 2;
+        const cy = gy + TILE / 2;
+        const dc = cx * nx + cy * ny;
+        const L = TILE * 1.5;
+        if (!this.stripes) this.stripes = makeCanvas();
+        const sctx = this.stripes.getContext('2d');
+        sctx.setTransform(1, 0, 0, 1, 0, 0);
+        sctx.clearRect(0, 0, TILE, TILE);
+        sctx.strokeStyle = '#000';
+        sctx.lineWidth = width;
+        sctx.beginPath();
+        for (let i = d0; i <= d1; i++) {
+            // Point on line i closest to the tile centre, in tile coordinates.
+            const off = i * spacing - dc;
+            const px = cx + nx * off - gx;
+            const py = cy + ny * off - gy;
+            sctx.moveTo(px - dx * L, py - dy * L);
+            sctx.lineTo(px + dx * L, py + dy * L);
+        }
+        sctx.stroke();
+        tctx.globalCompositeOperation = 'destination-in';
+        tctx.drawImage(this.stripes, 0, 0);
+        tctx.globalCompositeOperation = 'source-over';
     }
 
     drawDoubt(tctx, z, x, y) {

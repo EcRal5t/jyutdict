@@ -17,6 +17,14 @@ require_once __DIR__ . '/../core/db.php';
 
 $apply = in_array('--apply', $argv, true);
 
+function dialectMapSchemaColumnExists(PDO $dbh, $table, $column) {
+    $stmt = $dbh->prepare(
+        'SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?'
+    );
+    $stmt->execute([$table, $column]);
+    return (int)$stmt->fetchColumn() > 0;
+}
+
 function dialectMapSchemaTableExists(PDO $dbh, $table) {
     $stmt = $dbh->prepare(
         'SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?'
@@ -46,6 +54,7 @@ $tables = [
         `has_mask` TINYINT(1) NOT NULL DEFAULT 0,
         `mask_default` TINYINT(1) NOT NULL DEFAULT 1 COMMENT '1 = untouched mask reveals, 0 = hides',
         `content_json` MEDIUMTEXT NULL COMMENT 'Label objects for kind=labels',
+        `style_json` TEXT NULL COMMENT 'Rendering style, e.g. {\"hatch\":{angle,spacing,width}}',
         `note` TEXT NULL,
         `changed_seq` BIGINT UNSIGNED NOT NULL DEFAULT 0,
         `created_by` INT UNSIGNED NULL,
@@ -140,6 +149,29 @@ $tables = [
         PRIMARY KEY (`k`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
 
+    // Map notes: references, survey to-dos, disputes and remarks. Each note
+    // has optional points and areas (polygons) in z0 canvas pixels.
+    'dialect_map_notes' => "CREATE TABLE `dialect_map_notes` (
+        `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        `kind` VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'reference',
+        `status` VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'open',
+        `title` VARCHAR(255) NOT NULL,
+        `source` VARCHAR(500) NULL COMMENT 'Author / publication',
+        `year` VARCHAR(32) NULL,
+        `pages` VARCHAR(64) NULL,
+        `body` TEXT NULL,
+        `geometry_json` MEDIUMTEXT NULL COMMENT '{points:[[x,y]], areas:[[[x,y],...],...]}',
+        `version` INT UNSIGNED NOT NULL DEFAULT 1,
+        `created_by` INT UNSIGNED NULL,
+        `updated_by` INT UNSIGNED NULL,
+        `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        `deleted_at` DATETIME NULL,
+        `changed_seq` BIGINT UNSIGNED NOT NULL DEFAULT 0,
+        PRIMARY KEY (`id`),
+        KEY `idx_changed_seq` (`changed_seq`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
+
     // Chunked uploads of the public composite image.
     'dialect_map_uploads' => "CREATE TABLE `dialect_map_uploads` (
         `id` CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -159,6 +191,23 @@ foreach ($tables as $name => $sql) {
         continue;
     }
     echo $sql . ";\n\n";
+    if ($apply) {
+        $dbh->exec($sql);
+    }
+    $changes++;
+}
+
+// Columns added after the first release.
+$columns = [
+    ['dialect_map_layers', 'style_json', "ALTER TABLE `dialect_map_layers` ADD COLUMN `style_json` TEXT NULL AFTER `content_json`"],
+];
+foreach ($columns as [$table, $column, $sql]) {
+    if (!dialectMapSchemaTableExists($dbh, $table) || dialectMapSchemaColumnExists($dbh, $table, $column)) {
+        continue;
+    }
+    echo $sql . ";
+
+";
     if ($apply) {
         $dbh->exec($sql);
     }

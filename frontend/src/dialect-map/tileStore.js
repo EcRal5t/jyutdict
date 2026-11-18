@@ -293,6 +293,22 @@ export class TileStore {
         return true;
     }
 
+    /** z0 tiles [x, y] of a layer plane that have content (server or local). */
+    z0Tiles(l, p) {
+        const out = new Map();
+        const prefix = `${l}:${p}:0:`;
+        for (const key of this.manifest.keys()) {
+            if (key.startsWith(prefix)) {
+                const [, , , x, y] = key.split(':').map(Number);
+                out.set(`${x}:${y}`, [x, y]);
+            }
+        }
+        for (const ed of this.editable.values()) {
+            if (ed.l === l && ed.p === p) out.set(`${ed.x}:${ed.y}`, [ed.x, ed.y]);
+        }
+        return [...out.values()];
+    }
+
     dirtyEntries(l = null) {
         return [...this.editable.values()].filter((e) => e.dirty && (l === null || e.l === l));
     }

@@ -3,13 +3,60 @@
  * Vue owns the reactive state; the engine reads it through `host` callbacks
  * and reports user intents (create label, open comment, …) back through them.
  */
-import { TILE, MAX_Z, MAX_PAINT_Z, SEL_Z, BACKGROUND } from './constants.js';
+import { TILE, MAX_Z, MAX_PAINT_Z, SEL_Z, BACKGROUND, NOTE_KINDS, compositeOp } from './constants.js';
 import { TileStore, makeCanvas } from './tileStore.js';
 import { Compositor } from './compositor.js';
 import { Basemap } from './basemap.js';
-import { Selection, polygonRegion, floodFill, maskToRegion } from './selection.js';
-import { Painter } from './painter.js';
-import { drawLabels, hitLabel } from './labels.js';
+import { Selection, polygonRegion, ringsRegion, floodFill, maskToRegion } from './selection.js';
+import { Painter, Edit } from './painter.js';
+import { drawLabelSet, hitPlacement, collectLabels } from './labels.js';
+import { traceMask, simplifyRing, ringArea, pointInRings, ringsAnchor, rgbHex } from './geometry.js';
+
+const BRUSH_TOOLS = ['brush', 'eraser', 'smudge', 'blur'];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Premultiplied box blur (radius r) of RGBA data; returns Float32Array premultiplied RGBA. */
+function boxBlurPremul(data, w, h, r) {
+    const n = w * h;
+    const a = new Float32Array(n * 4);
+    for (let i = 0; i < n; i++) {
+        const al = data[i * 4 + 3] / 255;
+        a[i * 4] = data[i * 4] * al;
+        a[i * 4 + 1] = data[i * 4 + 1] * al;
+        a[i * 4 + 2] = data[i * 4 + 2] * al;
+        a[i * 4 + 3] = al;
+    }
+    const b = new Float32Array(n * 4);
+    const win = 2 * r + 1;
+    // Horizontal pass a -> b, vertical pass b -> a.
+    for (let y = 0; y < h; y++) {
+        for (let c = 0; c < 4; c++) {
+            let acc = 0;
+            for (let x = -r; x <= r; x++) acc += x >= 0 && x < w ? a[(y * w + x) * 4 + c] : 0;
+            for (let x = 0; x < w; x++) {
+                b[(y * w + x) * 4 + c] = acc / win;
+                const xo = x - r;
+                const xi = x + r + 1;
+                if (xo >= 0) acc -= a[(y * w + xo) * 4 + c];
+                if (xi < w) acc += a[(y * w + xi) * 4 + c];
+            }
+        }
+    }
+    for (let x = 0; x < w; x++) {
+        for (let c = 0; c < 4; c++) {
+            let acc = 0;
+            for (let y = -r; y <= r; y++) acc += y >= 0 && y < h ? b[(y * w + x) * 4 + c] : 0;
+            for (let y = 0; y < h; y++) {
+                a[(y * w + x) * 4 + c] = acc / win;
+                const yo = y - r;
+                const yi = y + r + 1;
+                if (yo >= 0) acc -= b[(yo * w + x) * 4 + c];
+                if (yi < h) acc += b[(yi * w + x) * 4 + c];
+            }
+        }
+    }
+    return a;
+}
 
 const MAX_UNDO = 40;
 const MIN_ZOOM = 1 / 48;
@@ -41,7 +88,16 @@ export class MapEngine {
         this.lasso = null;
         this.gradientLine = null;
         this.labelDrag = null;
-        this.selectedLabel = null;
+        this.selectedLabels = null; // { layerId, ids: Set }
+        this.labelPlacements = [];
+        this.labelCollide = true;
+        this.labelMode = null; // { kind: 'path' | 'anchor', layerId, id }
+        this.showNotes = true;
+        this.showPlaces = false;
+        this.notePlacements = [];
+        this.placePlacements = [];
+        this.noteCache = new WeakMap();
+        this.inspectPoint = null;
         this.undoStack = [];
         this.redoStack = [];
         this.showBasemap = true;
@@ -219,6 +275,9 @@ export class MapEngine {
         const { ctx } = this;
         const v = this.view;
         const sv = this.screenView();
+        // Hatch spacing is in screen px: z ≥ 1 tiles show at ~1:1, z0 tiles may be magnified.
+        const mag = 2 ** Math.round(Math.log2(Math.max(1, v.zoom * v.dpr)));
+        if (!this.exporting) this.compositor.setHatchScale(v.dpr, v.dpr / mag);
         ctx.setTransform(v.dpr, 0, 0, v.dpr, 0, 0);
         ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 1;
@@ -266,22 +325,173 @@ export class MapEngine {
             ctx.globalCompositeOperation = 'source-over';
         }
         if (this.showLabels) this.drawLabelLayers(ctx, sv);
+        else this.labelPlacements = [];
+        if (this.showPlaces) this.drawPlaces(ctx, sv);
+        else this.placePlacements = [];
+        if (this.showNotes) this.drawNotes(ctx, sv);
+        else this.notePlacements = [];
         this.drawOverlays(ctx, sv);
         if (loading) setTimeout(() => this.requestRender(), 250);
     }
 
     drawLabelLayers(ctx, sv) {
-        const walk = (nodes, visible) => {
-            for (const node of nodes) {
-                const vis = visible && this.host.isVisible(node.layer);
-                if (node.layer.kind === 'group') walk(node.children, vis);
-                else if (node.layer.kind === 'labels' && vis) {
-                    const selected = this.selectedLabel && this.selectedLabel.layerId === node.layer.id ? this.selectedLabel.id : null;
-                    drawLabels(ctx, node.layer, sv, { selectedId: selected });
-                }
+        const entries = collectLabels(this.host.getTree(), (l) => this.host.isVisible(l));
+        const sel = this.selectedLabels
+            ? new Set([...this.selectedLabels.ids].map((id) => `${this.selectedLabels.layerId}:${id}`))
+            : null;
+        this.labelPlacements = drawLabelSet(ctx, entries, sv, { collide: this.labelCollide, selected: sel });
+    }
+
+    /** Pins for a note: its points, or one pin on its areas. Cached per note object. */
+    notePins(note) {
+        let c = this.noteCache.get(note);
+        if (!c) {
+            const g = note.geometry || { points: [], areas: [] };
+            const pins = g.points.slice();
+            if (!pins.length && g.areas.length) {
+                const a = ringsAnchor(g.areas);
+                if (a) pins.push(a);
             }
-        };
-        walk(this.host.getTree(), true);
+            c = { pins };
+            this.noteCache.set(note, c);
+        }
+        return c.pins;
+    }
+
+    drawNotes(ctx, sv) {
+        const notes = this.host.notes?.() || [];
+        const selectedId = this.host.selectedNoteId?.() ?? null;
+        const toS = (x, y) => [(x - sv.ox) * sv.scale, (y - sv.oy) * sv.scale];
+        const selected = notes.find((n) => n.id === selectedId);
+        if (selected && selected.geometry.areas.length) {
+            const kind = NOTE_KINDS[selected.kind] || NOTE_KINDS.note;
+            ctx.save();
+            ctx.beginPath();
+            for (const ring of selected.geometry.areas) {
+                ring.forEach(([x, y], i) => {
+                    const [px, py] = toS(x, y);
+                    if (i) ctx.lineTo(px, py);
+                    else ctx.moveTo(px, py);
+                });
+                ctx.closePath();
+            }
+            ctx.globalAlpha = 0.14;
+            ctx.fillStyle = kind.color;
+            ctx.fill('evenodd');
+            ctx.globalAlpha = 1;
+            ctx.setLineDash([7, 5]);
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = kind.color;
+            ctx.stroke();
+            ctx.restore();
+        }
+        // Cluster pins that would overlap; the selected note is always shown individually.
+        const cell = 30;
+        const cells = new Map();
+        const singles = [];
+        for (const note of notes) {
+            for (const [x, y] of this.notePins(note)) {
+                const [px, py] = toS(x, y);
+                if (px < -30 || py < -30 || px > sv.width + 30 || py > sv.height + 30) continue;
+                const pin = { note, x: px, y: py };
+                if (note.id === selectedId) {
+                    singles.push(pin);
+                    continue;
+                }
+                const k = `${Math.floor(px / cell)},${Math.floor(py / cell)}`;
+                if (!cells.has(k)) cells.set(k, []);
+                cells.get(k).push(pin);
+            }
+        }
+        const placements = [];
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (const list of cells.values()) {
+            if (list.length === 1) {
+                singles.unshift(list[0]);
+                continue;
+            }
+            const x = list.reduce((a, p) => a + p.x, 0) / list.length;
+            const y = list.reduce((a, p) => a + p.y, 0) / list.length;
+            ctx.fillStyle = 'rgba(30,41,59,0.85)';
+            ctx.strokeStyle = '#fff';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(x, y, 12, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#fff';
+            ctx.font = '700 11px Inter, sans-serif';
+            ctx.fillText(String(list.length), x, y + 0.5);
+            placements.push({ type: 'cluster', x, y, r: 13 });
+        }
+        for (const pin of singles) {
+            const kind = NOTE_KINDS[pin.note.kind] || NOTE_KINDS.note;
+            const sel = pin.note.id === selectedId;
+            const s2 = sel ? 11 : 9;
+            ctx.globalAlpha = pin.note.status === 'resolved' && !sel ? 0.55 : 1;
+            ctx.fillStyle = kind.color;
+            ctx.strokeStyle = sel ? '#111' : '#fff';
+            ctx.lineWidth = sel ? 2.5 : 1.5;
+            ctx.beginPath();
+            ctx.moveTo(pin.x, pin.y);
+            ctx.lineTo(pin.x - 5, pin.y - 6);
+            ctx.lineTo(pin.x - s2, pin.y - 6);
+            ctx.lineTo(pin.x - s2, pin.y - 6 - s2 * 2);
+            ctx.lineTo(pin.x + s2, pin.y - 6 - s2 * 2);
+            ctx.lineTo(pin.x + s2, pin.y - 6);
+            ctx.lineTo(pin.x + 5, pin.y - 6);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#fff';
+            ctx.font = `700 ${sel ? 14 : 12}px "Noto Serif HK", "Noto Serif TC", serif`;
+            ctx.fillText(kind.short, pin.x, pin.y - 6 - s2);
+            placements.push({ type: 'pin', note: pin.note, x: pin.x, y: pin.y - 6 - s2, r: s2 + 2 });
+        }
+        ctx.restore();
+        this.notePlacements = placements;
+    }
+
+    drawPlaces(ctx, sv) {
+        const places = this.host.places?.() || [];
+        const out = [];
+        const named = sv.scale >= 0.12;
+        ctx.save();
+        ctx.textBaseline = 'middle';
+        ctx.font = '600 11px "Noto Serif HK", "Noto Serif TC", serif';
+        ctx.lineJoin = 'round';
+        for (const p of places) {
+            const px = (p.x - sv.ox) * sv.scale;
+            const py = (p.y - sv.oy) * sv.scale;
+            if (px < -20 || py < -20 || px > sv.width + 20 || py > sv.height + 20) continue;
+            const r = 5;
+            const colors = p.colors.length ? p.colors : ['#888888'];
+            colors.forEach((c, i) => {
+                ctx.fillStyle = c;
+                ctx.beginPath();
+                ctx.moveTo(px, py);
+                ctx.arc(px, py, r, -Math.PI / 2 + (i * Math.PI * 2) / colors.length, -Math.PI / 2 + ((i + 1) * Math.PI * 2) / colors.length);
+                ctx.closePath();
+                ctx.fill();
+            });
+            ctx.strokeStyle = p.flag ? '#D32913' : '#fff';
+            ctx.lineWidth = p.flag ? 2.5 : 1.5;
+            ctx.beginPath();
+            ctx.arc(px, py, r, 0, Math.PI * 2);
+            ctx.stroke();
+            if (named) {
+                ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+                ctx.lineWidth = 3;
+                ctx.strokeText(p.name, px + 8, py);
+                ctx.fillStyle = '#1e293b';
+                ctx.fillText(p.name, px + 8, py);
+            }
+            out.push({ place: p, x: px, y: py });
+        }
+        ctx.restore();
+        this.placePlacements = out;
     }
 
     drawOverlays(ctx, sv) {
@@ -341,8 +551,48 @@ export class MapEngine {
                 ctx.restore();
             }
         }
+        if (this.inspectPoint) {
+            const px = (this.inspectPoint[0] - sv.ox) * sv.scale;
+            const py = (this.inspectPoint[1] - sv.oy) * sv.scale;
+            ctx.save();
+            for (const [color, w] of [['#fff', 4], ['#111', 1.5]]) {
+                ctx.strokeStyle = color;
+                ctx.lineWidth = w;
+                ctx.beginPath();
+                ctx.moveTo(px - 12, py);
+                ctx.lineTo(px - 4, py);
+                ctx.moveTo(px + 4, py);
+                ctx.lineTo(px + 12, py);
+                ctx.moveTo(px, py - 12);
+                ctx.lineTo(px, py - 4);
+                ctx.moveTo(px, py + 4);
+                ctx.lineTo(px, py + 12);
+                ctx.stroke();
+            }
+            ctx.restore();
+        }
         const tool = this.host.tool();
-        if (this.hover && ['brush', 'eraser', 'smudge', 'blur'].includes(tool.name)) {
+        if (this.gesture && this.gesture.kind === 'resize') {
+            const g = this.gesture;
+            const px = (g.anchor[0] - sv.ox) * sv.scale;
+            const py = (g.anchor[1] - sv.oy) * sv.scale;
+            const r = Math.max(2, (tool.size / 2) * sv.scale);
+            ctx.save();
+            ctx.fillStyle = 'rgba(211,41,19,0.12)';
+            ctx.strokeStyle = '#D32913';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(px, py, r, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.font = '700 12px Inter, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#111';
+            ctx.fillText(`${Math.round(tool.size)}`, px, py - r - 6);
+            ctx.restore();
+            return;
+        }
+        if (this.hover && BRUSH_TOOLS.includes(tool.name)) {
             const r = (tool.size / 2) * sv.scale;
             const px = (this.hover[0] - sv.ox) * sv.scale;
             const py = (this.hover[1] - sv.oy) * sv.scale;
@@ -389,6 +639,12 @@ export class MapEngine {
 
     onWheel(e) {
         e.preventDefault();
+        if (e.altKey && BRUSH_TOOLS.includes(this.host.tool().name)) {
+            const t = this.host.tool();
+            this.host.setBrushSize?.(t.size * Math.exp(-e.deltaY * 0.0025));
+            this.requestRender();
+            return;
+        }
         if (e.ctrlKey || !e.shiftKey) {
             const k = Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015));
             this.setZoom(this.view.zoom * k, [e.clientX, e.clientY]);
@@ -421,6 +677,11 @@ export class MapEngine {
         }
         if (e.button !== 0 && e.pointerType === 'mouse') return;
         const [x, y] = this.toCanvas(e.clientX, e.clientY);
+        if (e.shiftKey && BRUSH_TOOLS.includes(tool.name)) {
+            this.gesture = { kind: 'resize', startX: e.clientX, startY: e.clientY, size0: tool.size, anchor: [x, y] };
+            this.requestRender();
+            return;
+        }
         this.startTool(tool, x, y, e);
     }
 
@@ -454,6 +715,12 @@ export class MapEngine {
             g.last = [e.clientX, e.clientY];
             return;
         }
+        if (g.kind === 'resize') {
+            // Right = bigger; doubling every 120 px.
+            this.host.setBrushSize?.(g.size0 * 2 ** ((e.clientX - g.startX) / 120));
+            this.requestRender();
+            return;
+        }
         const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
         for (const ev of events.length ? events : [e]) {
             const [cx, cy] = this.toCanvas(ev.clientX, ev.clientY);
@@ -470,8 +737,9 @@ export class MapEngine {
             if (this.pointers.size === 0) this.gesture = null;
             return;
         }
-        if (g.kind === 'pan') {
+        if (g.kind === 'pan' || g.kind === 'resize') {
             this.gesture = null;
+            this.requestRender();
             return;
         }
         const [x, y] = this.toCanvas(e.clientX, e.clientY);
@@ -592,7 +860,18 @@ export class MapEngine {
                 break;
             }
             case 'labels':
-                this.labelDown(x, y);
+                this.labelDown(x, y, e);
+                break;
+            case 'note': {
+                const hit = this.hitNote(x, y);
+                if (hit && hit.type === 'cluster') this.setZoom(this.view.zoom * 2.5, [e.clientX, e.clientY]);
+                else this.host.onNoteClick?.(hit ? hit.note.id : null, Math.round(x), Math.round(y));
+                break;
+            }
+            case 'inspect':
+                this.inspectPoint = [x, y];
+                this.host.onInspect?.(x, y);
+                this.requestRender();
                 break;
             case 'comment': {
                 const hit = this.hitComment(x, y);
@@ -613,11 +892,19 @@ export class MapEngine {
             const last = this.lasso[this.lasso.length - 1];
             if (Math.hypot(x - last[0], y - last[1]) * this.view.zoom > 2) this.lasso.push([x, y]);
         } else if (g.kind === 'gradient') this.gradientLine[1] = [x, y];
-        else if (g.kind === 'label-drag') {
+        else if (g.kind === 'label-path') {
+            const last = this.lasso[this.lasso.length - 1];
+            if (Math.hypot(x - last[0], y - last[1]) * this.view.zoom > 3) this.lasso.push([x, y]);
+        } else if (g.kind === 'label-drag') {
             const d = this.labelDrag;
-            d.label.x = Math.round(d.origX + x - d.startX);
-            d.label.y = Math.round(d.origY + y - d.startY);
-            d.moved = true;
+            const dx = Math.round(x - d.startX);
+            const dy = Math.round(y - d.startY);
+            for (const it of d.items) {
+                it.label.x = it.x + dx;
+                it.label.y = it.y + dy;
+                if (it.path) it.label.path = it.path.map(([px, py]) => [px + dx, py + dy]);
+            }
+            d.moved = d.moved || dx !== 0 || dy !== 0;
         }
     }
 
@@ -636,10 +923,19 @@ export class MapEngine {
             const [a, b] = this.gradientLine;
             this.gradientLine = null;
             if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 2) this.runBusy(() => this.gradientFill(g.target, a, b));
+        } else if (g.kind === 'label-path') {
+            const pts = this.lasso;
+            this.lasso = null;
+            const mode = this.labelMode;
+            this.labelMode = null;
+            if (mode && pts.length >= 2) {
+                const simple = simplifyRing(pts, 1.5 / this.view.zoom).map(([px, py]) => [Math.round(px), Math.round(py)]);
+                this.host.onLabelPath?.(mode, simple.length >= 2 ? simple : [pts[0], pts[pts.length - 1]]);
+            }
         } else if (g.kind === 'label-drag') {
             const d = this.labelDrag;
             this.labelDrag = null;
-            if (d.moved) this.host.onLabelMoved?.(d.layer, d.label, d.origX, d.origY);
+            if (d.moved) this.host.onLabelsMoved?.(d.layer, d.items.map((it) => ({ id: it.label.id, x: it.x, y: it.y, path: it.path })));
         }
     }
 
@@ -898,36 +1194,287 @@ export class MapEngine {
 
     // ---- labels & comments -------------------------------------------------------
 
-    labelDown(x, y) {
+    labelDown(x, y, e) {
         const target = this.host.activeTarget();
-        const slop = 6 / this.view.zoom;
-        // Prefer the active label layer; otherwise any visible label layer (read-only select).
-        const layers = [];
-        const walk = (nodes) => nodes.forEach((n) => {
-            if (n.layer.kind === 'group') walk(n.children);
-            else if (n.layer.kind === 'labels' && this.host.isVisible(n.layer)) layers.push(n.layer);
-        });
-        walk(this.host.getTree());
-        if (target && target.kind === 'labels') {
-            const own = this.host.getLayer(target.layerId);
-            layers.sort((p, q) => (p === own ? -1 : q === own ? 1 : 0));
+        if (this.labelMode) {
+            if (this.labelMode.kind === 'anchor') {
+                const mode = this.labelMode;
+                this.labelMode = null;
+                this.host.onLabelAnchor?.(mode, [Math.round(x), Math.round(y)]);
+            } else {
+                this.lasso = [[x, y]];
+                this.gesture = { kind: 'label-path' };
+            }
+            return;
         }
-        for (const layer of layers) {
-            const hit = hitLabel(layer, x, y, slop);
-            if (hit) {
-                this.selectedLabel = { layerId: layer.id, id: hit.id };
-                this.host.onLabelClick?.(layer, hit, x, y);
-                if (target && target.layerId === layer.id) {
-                    this.labelDrag = { layer, label: hit, startX: x, startY: y, origX: hit.x, origY: hit.y, moved: false };
-                    this.gesture = { kind: 'label-drag' };
-                }
-                this.requestRender();
-                return;
+        const sv = this.screenView();
+        const sx = (x - sv.ox) * sv.scale;
+        const sy = (y - sv.oy) * sv.scale;
+        const own = target && target.kind === 'labels' ? target.layerId : null;
+        const hit = hitPlacement(this.labelPlacements, sx, sy, 4, own);
+        if (hit) {
+            const editable = own === hit.layer.id;
+            const sel = this.selectedLabels;
+            const inSel = sel && sel.layerId === hit.layer.id && sel.ids.has(hit.label.id);
+            if (e?.shiftKey && editable && sel && sel.layerId === hit.layer.id) {
+                if (inSel) sel.ids.delete(hit.label.id);
+                else sel.ids.add(hit.label.id);
+            } else if (!inSel) {
+                this.selectedLabels = { layerId: hit.layer.id, ids: new Set([hit.label.id]) };
+            }
+            const ids = this.selectedLabels.ids;
+            this.host.onLabelClick?.(hit.layer, hit.label, x, y, ids.size);
+            this.host.onLabelSelection?.();
+            if (editable && ids.size) {
+                const items = (hit.layer.content || []).filter((l) => ids.has(l.id))
+                    .map((l) => ({ label: l, x: l.x, y: l.y, path: l.path ? l.path.map((p) => p.slice()) : null }));
+                this.labelDrag = { layer: hit.layer, items, startX: x, startY: y, moved: false };
+                this.gesture = { kind: 'label-drag' };
+            }
+            this.requestRender();
+            return;
+        }
+        this.selectedLabels = null;
+        this.host.onLabelSelection?.();
+        this.host.onLabelClick?.(own ? this.host.getLayer(own) : null, null, Math.round(x), Math.round(y), 0);
+        this.requestRender();
+    }
+
+    selectLabels(layerId, ids) {
+        this.selectedLabels = ids && ids.length ? { layerId, ids: new Set(ids) } : null;
+        this.host.onLabelSelection?.();
+        this.requestRender();
+    }
+
+    hitNote(x, y) {
+        const sv = this.screenView();
+        const sx = (x - sv.ox) * sv.scale;
+        const sy = (y - sv.oy) * sv.scale;
+        for (let i = this.notePlacements.length - 1; i >= 0; i--) {
+            const p = this.notePlacements[i];
+            if (Math.hypot(p.x - sx, p.y - sy) <= p.r) return p;
+        }
+        return null;
+    }
+
+    // ---- inspection --------------------------------------------------------------
+
+    /** Colour of every paint/doubt layer at a z0 point (full resolution, ignoring masks). */
+    async sampleLayers(x, y) {
+        const tx = Math.floor(x / TILE);
+        const ty = Math.floor(y / TILE);
+        const px = Math.floor(x - tx * TILE);
+        const py = Math.floor(y - ty * TILE);
+        const c = makeCanvas(1, 1);
+        const cctx = c.getContext('2d', { willReadFrequently: true });
+        const leaves = [];
+        const walk = (nodes, path) => nodes.forEach((n) => {
+            if (n.layer.kind === 'group') walk(n.children, [...path, n.layer.name]);
+            else if (n.layer.kind !== 'labels') leaves.push({ layer: n.layer, path });
+        });
+        walk(this.host.getTree(), []);
+        const out = [];
+        for (const { layer, path } of leaves.reverse()) {
+            let src = this.store.editableEntry(layer.id, 0, tx, ty)?.canvas || null;
+            if (!src) {
+                const h = this.store.hash(layer.id, 0, 0, tx, ty);
+                if (h) src = await this.store.loadImage(h);
+            }
+            if (!src) continue;
+            cctx.clearRect(0, 0, 1, 1);
+            cctx.drawImage(src, px, py, 1, 1, 0, 0, 1, 1);
+            const d = cctx.getImageData(0, 0, 1, 1).data;
+            if (d[3]) out.push({ layer, path, color: rgbHex(d[0], d[1], d[2]), alpha: d[3] / 255 });
+        }
+        return out;
+    }
+
+    /** Composited paint colour (no background) at z0 points, sampled at display level z. */
+    async compositeSamples(points, z = 2) {
+        const span = TILE << z;
+        const groups = new Map();
+        points.forEach(([x, y], i) => {
+            const k = `${Math.floor(x / span)}:${Math.floor(y / span)}`;
+            if (!groups.has(k)) groups.set(k, []);
+            groups.get(k).push(i);
+        });
+        const out = new Array(points.length).fill(null);
+        const tmp = makeCanvas();
+        const tctx = tmp.getContext('2d', { willReadFrequently: true });
+        for (const [k, idx] of groups) {
+            const [tx, ty] = k.split(':').map(Number);
+            if (tx < 0 || ty < 0 || tx * span >= this.host.canvasW || ty * span >= this.host.canvasH) continue;
+            for (let attempt = 0; ; attempt++) {
+                tctx.setTransform(1, 0, 0, 1, 0, 0);
+                tctx.globalCompositeOperation = 'source-over';
+                tctx.globalAlpha = 1;
+                tctx.clearRect(0, 0, TILE, TILE);
+                if (this.compositor.renderInto(tctx, z, tx, ty)) break;
+                if (attempt > 100) throw new Error('圖塊載入逾時');
+                await sleep(100);
+            }
+            const data = tctx.getImageData(0, 0, TILE, TILE).data;
+            for (const i of idx) {
+                const [x, y] = points[i];
+                const px = Math.min(TILE - 1, Math.floor((x - tx * span) / (1 << z)));
+                const py = Math.min(TILE - 1, Math.floor((y - ty * span) / (1 << z)));
+                const o = (py * TILE + px) * 4;
+                out[i] = { color: rgbHex(data[o], data[o + 1], data[o + 2]), alpha: data[o + 3] / 255 };
             }
         }
-        this.selectedLabel = null;
-        this.host.onLabelClick?.(target && target.kind === 'labels' ? this.host.getLayer(target.layerId) : null, null, Math.round(x), Math.round(y));
+        return out;
+    }
+
+    // ---- selections <-> polygons --------------------------------------------------
+
+    /** Current selection as simplified rings in z0 px, or null. */
+    selectionToRings() {
+        const m = this.selection.toMask(1500);
+        if (!m) return null;
+        const rings = traceMask(m.mask, m.w, m.h)
+            .map((r) => simplifyRing(r, 0.8))
+            .filter((r) => r.length >= 3 && Math.abs(ringArea(r)) >= 4)
+            .map((r) => r.map(([px, py]) => [Math.round(m.x0 + px / m.scale), Math.round(m.y0 + py / m.scale)]));
+        return rings.length ? rings : null;
+    }
+
+    ringsToSelection(rings, mode = 'replace') {
+        if (!rings || !rings.length) return;
+        this.selection.apply(ringsRegion(rings), mode);
+    }
+
+    pointInNote(note, x, y, slopPx = 14) {
+        const g = note.geometry;
+        if (g.areas.length && pointInRings(g.areas, x, y)) return true;
+        const tol = slopPx / this.view.zoom;
+        return g.points.some(([px, py]) => Math.hypot(px - x, py - y) <= tol);
+    }
+
+    // ---- layer-wide operations -------------------------------------------------------
+
+    /**
+     * Fill the gaps of a striped (hatched) layer: each pixel takes the average
+     * colour of its neighbourhood (radius px) with alpha boosted by gain.
+     * Undoable; works on every z0 tile of the target plane plus neighbours.
+     */
+    async closeGaps(target, radius, gain, onProgress) {
+        const l = target.layerId;
+        const p = target.plane;
+        const r = Math.max(1, Math.min(64, Math.round(radius)));
+        const base = this.store.z0Tiles(l, p);
+        const set = new Map();
+        for (const [x, y] of base) {
+            for (let dy = -1; dy <= 1; dy++) {
+                for (let dx = -1; dx <= 1; dx++) {
+                    const tx = x + dx;
+                    const ty = y + dy;
+                    if (tx >= 0 && ty >= 0 && tx < this.cols && ty < this.rows) set.set(`${tx}:${ty}`, [tx, ty]);
+                }
+            }
+        }
+        const tiles = [...set.values()];
+        await Promise.all(base.map(([x, y]) => this.store.ensureEditable(l, p, x, y)));
+        const outputs = [];
+        const W = TILE + 2 * r;
+        for (let i = 0; i < tiles.length; i++) {
+            const [x, y] = tiles[i];
+            const src = this.painter.readRegion(l, p, x * TILE - r, y * TILE - r, W, W);
+            if (!src) continue;
+            const data = src.getContext('2d').getImageData(0, 0, W, W).data;
+            const blur = boxBlurPremul(data, W, W, r);
+            const out = new ImageData(TILE, TILE);
+            const o = out.data;
+            let any = false;
+            let changed = false;
+            for (let yy = 0; yy < TILE; yy++) {
+                for (let xx = 0; xx < TILE; xx++) {
+                    const si = ((yy + r) * W + xx + r) * 4;
+                    const di = (yy * TILE + xx) * 4;
+                    const ao = data[si + 3];
+                    const ba = blur[si + 3];
+                    const an = Math.min(255, ba * gain * 255);
+                    if (ba > 0.002 && an > ao + 1) {
+                        o[di] = blur[si] / ba;
+                        o[di + 1] = blur[si + 1] / ba;
+                        o[di + 2] = blur[si + 2] / ba;
+                        o[di + 3] = an;
+                        changed = true;
+                    } else {
+                        o[di] = data[si];
+                        o[di + 1] = data[si + 1];
+                        o[di + 2] = data[si + 2];
+                        o[di + 3] = ao;
+                    }
+                    if (o[di + 3]) any = true;
+                }
+            }
+            if (changed && any) outputs.push([x, y, out]);
+            onProgress?.((i + 1) / tiles.length);
+            if (i % 6 === 5) await sleep(0);
+        }
+        const edit = new Edit(this.store, l, p, '閉合間隙');
+        for (const [x, y, out] of outputs) {
+            const ed = this.store.editableNow(l, p, x, y);
+            if (!ed) continue;
+            edit.touch(ed);
+            ed.ctx.putImageData(out, 0, 0);
+            this.store.markEdited(ed);
+        }
+        if (edit.finish()) this.pushUndo(edit);
         this.requestRender();
+        return outputs.length;
+    }
+
+    /**
+     * Draw layer `src` (with its mask, opacity and blend mode) into layer
+     * `dst` tile by tile. Not undoable locally (use history); afterChunk()
+     * lets the caller save and free memory between batches.
+     */
+    async mergeLayer(src, dst, { onProgress, afterChunk } = {}) {
+        const tiles = this.store.z0Tiles(src.id, 0);
+        const tmp = makeCanvas();
+        const tctx = tmp.getContext('2d');
+        const load = async (l, p, x, y) => {
+            const ed = this.store.editableEntry(l, p, x, y);
+            if (ed) return ed.canvas;
+            const h = this.store.hash(l, p, 0, x, y);
+            return h ? this.store.loadImage(h) : null;
+        };
+        for (let i = 0; i < tiles.length; i++) {
+            const [x, y] = tiles[i];
+            const img = await load(src.id, 0, x, y);
+            if (img) {
+                tctx.setTransform(1, 0, 0, 1, 0, 0);
+                tctx.globalCompositeOperation = 'source-over';
+                tctx.clearRect(0, 0, TILE, TILE);
+                tctx.drawImage(img, 0, 0);
+                let visible = true;
+                if (src.has_mask) {
+                    const m = await load(src.id, 1, x, y);
+                    if (m) {
+                        tctx.globalCompositeOperation = 'destination-in';
+                        tctx.drawImage(m, 0, 0);
+                        tctx.globalCompositeOperation = 'source-over';
+                    } else if (Number(src.mask_default) !== 1) {
+                        visible = false;
+                    }
+                }
+                if (visible) {
+                    const ed = await this.store.ensureEditable(dst.id, 0, x, y);
+                    ed.ctx.save();
+                    ed.ctx.globalAlpha = src.opacity;
+                    ed.ctx.globalCompositeOperation = compositeOp(src.blend_mode);
+                    ed.ctx.drawImage(tmp, 0, 0);
+                    ed.ctx.restore();
+                    this.store.markEdited(ed);
+                }
+            }
+            onProgress?.((i + 1) / tiles.length);
+            if (i % 16 === 15 || i === tiles.length - 1) await afterChunk?.();
+        }
+        this.forgetLayer(dst.id);
+        this.requestRender();
+        return tiles.length;
     }
 
     hitComment(x, y) {

@@ -155,6 +155,24 @@ export class Selection {
         ctx.restore();
     }
 
+    /** Rasterise the selection into a 0/1 mask of at most maxSize px per side. */
+    toMask(maxSize = 1500) {
+        const b = this.bbox();
+        if (!b) return null;
+        const scale = Math.min(1 / (1 << SEL_Z), maxSize / Math.max(b[2] - b[0], b[3] - b[1]));
+        const w = Math.max(1, Math.ceil((b[2] - b[0]) * scale));
+        const h = Math.max(1, Math.ceil((b[3] - b[1]) * scale));
+        const c = makeCanvas(w, h);
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, w, h);
+        this.clip(ctx, b[0], b[1], scale, w, h);
+        const data = ctx.getImageData(0, 0, w, h).data;
+        const mask = new Uint8Array(w * h);
+        for (let i = 0; i < mask.length; i++) mask[i] = data[i * 4 + 3] > 127 ? 1 : 0;
+        return { mask, w, h, x0: b[0], y0: b[1], scale };
+    }
+
     /** z0 bbox of the selection, or null. */
     bbox() {
         if (!this.active || !this.tiles.size) return null;
@@ -245,6 +263,22 @@ export function polygonRegion(points, scale = 1 / (1 << SEL_Z)) {
     ctx.closePath();
     ctx.fill();
     return { canvas, x0, y0, scale };
+}
+
+/** Region from several rings filled even-odd (holes subtract). */
+export function ringsRegion(rings, scale = 1 / (1 << SEL_Z)) {
+    const all = rings.flat();
+    const region = polygonRegion(all, scale);
+    const ctx = region.canvas.getContext('2d');
+    ctx.clearRect(0, 0, region.canvas.width, region.canvas.height);
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    for (const ring of rings) {
+        ring.forEach(([x, y], i) => (i ? ctx.lineTo : ctx.moveTo).call(ctx, (x - region.x0) * scale, (y - region.y0) * scale));
+        ctx.closePath();
+    }
+    ctx.fill('evenodd');
+    return region;
 }
 
 /**

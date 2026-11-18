@@ -3,7 +3,8 @@
  * GET /api/v1.0/dialect-map/state?since=N
  *
  * Editor bootstrap (since=0) and polling feed: layers, tile pointers,
- * live locks, comments and composite status changed after sequence N.
+ * live locks, comments, notes, label styles and composite status changed
+ * after sequence N.
  */
 
 header('Content-Type: application/json; charset=utf-8');
@@ -68,6 +69,18 @@ foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
     ];
 }
 
+$stmt = $dbh->prepare(
+    'SELECT n.*, c.`nickname` AS c_nickname, c.`email` AS c_email, u.`nickname` AS u_nickname, u.`email` AS u_email
+     FROM `dialect_map_notes` AS n
+     LEFT JOIN `users` AS c ON c.`id` = n.`created_by`
+     LEFT JOIN `users` AS u ON u.`id` = n.`updated_by`
+     WHERE n.`changed_seq` > ?' . ($since === 0 ? ' AND n.`deleted_at` IS NULL' : '')
+);
+$stmt->execute([$since]);
+$notes = array_map('dialectMapNoteOut', $stmt->fetchAll(PDO::FETCH_ASSOC));
+
+$labelStyles = dialectMapLabelStyles($dbh);
+
 $composite = dialectMapGetMeta($dbh, 'composite');
 $contentSeq = dialectMapContentSeq($dbh);
 
@@ -92,6 +105,8 @@ outputJson([
     'tiles' => $tiles,
     'locks' => dialectMapLiveLocks($dbh),
     'comments' => $comments,
+    'notes' => $notes,
+    'label_styles' => $since === 0 || $labelStyles['seq'] > $since ? $labelStyles['classes'] : null,
     'composite' => $composite ? [
         'seq' => (int)$composite['seq'],
         'updated_at' => $composite['updated_at'],

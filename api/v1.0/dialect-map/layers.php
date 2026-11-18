@@ -6,6 +6,7 @@
  *     has_mask, mask_default, note, content}, message? }
  *   { action: move, layer_id, session_key, parent_id, index }   (index 0 = bottom)
  *   { action: delete, layer_id, session_key }
+ *   { action: duplicate, layer_id, session_key }   copies props, labels and tile pointers (no lock needed)
  *
  * Every change except create needs the caller's lock on that layer.
  */
@@ -101,6 +102,40 @@ try {
         outputJson(['ok' => true, 'layer' => dialectMapLayerOut(dialectMapLayerRow($dbh, $layerId)), 'seq' => $seq]);
     }
 
+    if ($action === 'duplicate') {
+        $dbh->beginTransaction();
+        $src = dialectMapLayerRow($dbh, (int)($body['layer_id'] ?? 0));
+        if ($src['kind'] === 'group') {
+            outputJson(['error' => 'Groups cannot be duplicated'], 400);
+        }
+        $seq = dialectMapNextSeq($dbh);
+        $name = mb_substr($src['name'] . ' 副本', 0, 255);
+        $dbh->prepare(
+            'INSERT INTO `dialect_map_layers` (`parent_id`, `kind`, `name`, `visible`, `opacity`, `blend_mode`, `has_mask`, `mask_default`,
+                `content_json`, `style_json`, `note`, `created_by`, `changed_seq`)
+             SELECT `parent_id`, `kind`, ?, `visible`, `opacity`, `blend_mode`, `has_mask`, `mask_default`,
+                `content_json`, `style_json`, `note`, ?, ? FROM `dialect_map_layers` WHERE `id` = ?'
+        )->execute([$name, $userId, $seq, (int)$src['id']]);
+        $layerId = (int)$dbh->lastInsertId();
+        // Tiles are content addressed: copying the pointers copies the pixels.
+        $dbh->prepare(
+            "INSERT INTO `dialect_map_tiles` (`layer_id`, `plane`, `z`, `x`, `y`, `hash`, `changed_seq`)
+             SELECT ?, `plane`, `z`, `x`, `y`, `hash`, ? FROM `dialect_map_tiles` WHERE `layer_id` = ? AND `hash` <> ''"
+        )->execute([$layerId, $seq, (int)$src['id']]);
+        // Directly above the source.
+        $siblings = dialectMapLayersSiblings($dbh, $src['parent_id'] === null ? null : (int)$src['parent_id'], $layerId);
+        $index = array_search((int)$src['id'], $siblings, true);
+        dialectMapLayersPlace($dbh, $layerId, $src['parent_id'] === null ? null : (int)$src['parent_id'], $index === false ? null : $index + 1, $seq);
+        dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'create', '複製自「' . $src['name'] . '」', null,
+            ['name' => $name, 'kind' => $src['kind'], 'copied_from' => (int)$src['id']]);
+        $dbh->prepare(
+            'INSERT INTO `dialect_map_locks` (`layer_id`, `user_id`, `session_key`, `acquired_at`, `heartbeat_at`, `activity_at`)
+             VALUES (?, ?, ?, NOW(), NOW(), NOW())'
+        )->execute([$layerId, $userId, $sessionKey]);
+        $dbh->commit();
+        outputJson(['ok' => true, 'layer' => dialectMapLayerOut(dialectMapLayerRow($dbh, $layerId)), 'seq' => $seq]);
+    }
+
     $layerId = (int)($body['layer_id'] ?? 0);
     $dbh->beginTransaction();
     $layer = dialectMapLayerRow($dbh, $layerId, true);
@@ -138,6 +173,13 @@ try {
         if (array_key_exists('note', $props)) {
             $set[] = '`note` = ?';
             $args[] = mb_substr((string)$props['note'], 0, 5000);
+        }
+        if (array_key_exists('style', $props)) {
+            if (!in_array($layer['kind'], ['paint', 'doubt'], true)) {
+                outputJson(['error' => 'Only paint layers have a style'], 400);
+            }
+            $set[] = '`style_json` = ?';
+            $args[] = dialectMapCleanStyle($props['style']);
         }
         $clearMask = false;
         if (array_key_exists('has_mask', $props)) {

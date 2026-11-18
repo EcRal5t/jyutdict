@@ -5,7 +5,7 @@
 import api from '@/api/dialectMap.js';
 import { TILE, BACKGROUND, DATA_BASE } from './constants.js';
 import { makeCanvas } from './tileStore.js';
-import { drawLabels } from './labels.js';
+import { drawLabelSet, collectLabels, setLabelStyles } from './labels.js';
 
 const POLL_MS = 3000;
 const POLL_HIDDEN_MS = 15000;
@@ -127,13 +127,22 @@ export class Session {
             store?.setHash(l, p, z, x, y, hash);
         }
         for (const c of data.comments || []) s.comments[c.id] = c;
+        for (const n of data.notes || []) {
+            if (n.deleted) delete s.notes[n.id];
+            else s.notes[n.id] = n;
+        }
+        if (data.label_styles && !s.labelStylesDirty) {
+            s.labelStyles = data.label_styles;
+            setLabelStyles(data.label_styles);
+            this.engine?.requestRender();
+        }
         if (data.locks) this.applyLocks(data.locks);
         if (data.composite !== undefined) s.composite = data.composite;
         if (data.content_seq !== undefined) s.contentSeq = data.content_seq;
         if (data.seq !== undefined) s.seq = Math.max(s.seq, data.seq);
         s.lastSync = Date.now();
         if ((data.layers || []).length) this.engine?.invalidateAll();
-        else if ((data.comments || []).length) this.engine?.requestRender();
+        else if ((data.comments || []).length || (data.notes || []).length) this.engine?.requestRender();
     }
 
     applyLocks(locks) {
@@ -385,6 +394,10 @@ export async function renderComposite(engine, state, onProgress) {
     const tile = makeCanvas();
     const tctx = tile.getContext('2d');
     let done = 0;
+    // Hatch spacing is in screen px; the composite is shown at 1:1.
+    engine.exporting = true;
+    engine.compositor.setHatchScale(1, 1);
+    try {
     for (let ty = 0; ty < rows; ty++) {
         for (let tx = 0; tx < cols; tx++) {
             for (let attempt = 0; ; attempt++) {
@@ -400,19 +413,16 @@ export async function renderComposite(engine, state, onProgress) {
             onProgress?.((done / (cols * rows)) * 0.6);
         }
     }
+    } finally {
+        engine.exporting = false;
+        engine.requestRender();
+    }
     await engine.basemap.load();
     ctx.globalCompositeOperation = 'multiply';
     engine.basemap.renderInto(ctx, z, 0, 0, { styleZ: z, scale, ox: 0, oy: 0, size: Math.max(W, H) });
     ctx.globalCompositeOperation = 'source-over';
     const view = { scale, ox: 0, oy: 0, width: W, height: H };
-    const walk = (nodes) => {
-        for (const node of nodes) {
-            if (!node.layer.visible) continue;
-            if (node.layer.kind === 'group') walk(node.children);
-            else if (node.layer.kind === 'labels') drawLabels(ctx, node.layer, view, { minPx: 0 });
-        }
-    };
-    walk(engine.host.getTree());
+    drawLabelSet(ctx, collectLabels(engine.host.getTree(), (l) => !!l.visible), view, { collide: engine.labelCollide, minPx: 0 });
     onProgress?.(0.7);
     const [fixed, seal] = await loadSeal();
     ctx.drawImage(seal, fixed.seal.x, fixed.seal.y, fixed.seal.w, fixed.seal.h);
@@ -445,6 +455,9 @@ export function createState() {
         locks: [],
         held: [],
         comments: {},
+        notes: {},
+        labelStyles: null,
+        labelStylesDirty: false,
         composite: null,
         labelDirty: {},
         saving: false,

@@ -71,6 +71,10 @@ export default {
     comments(payload) {
         return client.post('/comments', payload).then((r) => r.data);
     },
+    /** Notes (create/update/delete/import) and shared label styles (action: label_styles). */
+    notes(payload) {
+        return client.post('/notes', payload).then((r) => r.data);
+    },
     compositeInfo() {
         return axios.get(`${BASE}/composite`, { params: { info: 1 } }).then((r) => r.data);
     },

@@ -26,7 +26,8 @@ const DIALECT_MAP_BLEND_MODES = [
     'hard-light', 'soft-light', 'difference', 'exclusion', 'hue', 'saturation', 'color', 'luminosity',
     'pass-through',
 ];
-const DIALECT_MAP_LABEL_CLASSES = ['major', 'county', 'town', 'note'];
+const DIALECT_MAP_NOTE_KINDS = ['reference', 'todo', 'dispute', 'note'];
+const DIALECT_MAP_NOTE_STATUSES = ['open', 'verified', 'resolved'];
 
 function dialectMapTilesX($z = 0) {
     return (int)ceil(ceil(DIALECT_MAP_CANVAS_W / DIALECT_MAP_TILE) / (1 << $z));
@@ -105,11 +106,12 @@ function dialectMapCurrentSeq(PDO $dbh) {
 
 /** Latest sequence that changed anything drawn in the composite. */
 function dialectMapContentSeq(PDO $dbh) {
-    return (int)$dbh->query(
+    $styles = dialectMapGetMeta($dbh, 'label_styles');
+    return max((int)($styles['seq'] ?? 0), (int)$dbh->query(
         'SELECT GREATEST(
             (SELECT COALESCE(MAX(`changed_seq`), 0) FROM `dialect_map_layers`),
             (SELECT COALESCE(MAX(`changed_seq`), 0) FROM `dialect_map_tiles`))'
-    )->fetchColumn();
+    )->fetchColumn());
 }
 
 function dialectMapGetMeta(PDO $dbh, $key, $default = null) {
@@ -171,6 +173,7 @@ function dialectMapLayerOut(array $row) {
         'has_mask' => (bool)$row['has_mask'],
         'mask_default' => (int)$row['mask_default'],
         'content' => $row['kind'] === 'labels' ? (json_decode($row['content_json'] ?: '[]', true) ?: []) : null,
+        'style' => isset($row['style_json']) && $row['style_json'] !== null ? (json_decode($row['style_json'], true) ?: null) : null,
         'note' => $row['note'],
         'changed_seq' => (int)$row['changed_seq'],
         'deleted' => $row['deleted_at'] !== null,
@@ -187,12 +190,49 @@ function dialectMapLayerProps(array $row) {
         'has_mask' => (int)$row['has_mask'],
         'mask_default' => (int)$row['mask_default'],
         'note' => $row['note'],
+        'style' => $row['style_json'] ?? null,
         'parent_id' => $row['parent_id'] === null ? null : (int)$row['parent_id'],
         'position' => (int)$row['position'],
     ];
 }
 
-/** Validate and sanitise a labels payload. Coordinates are z0 canvas pixels. */
+/** Validate a layer style: {hatch: {angle, spacing, width}} (spacing/width in screen px). */
+function dialectMapCleanStyle($style) {
+    if ($style === null) {
+        return null;
+    }
+    if (!is_array($style)) {
+        outputJson(['error' => 'Invalid style'], 400);
+    }
+    $out = [];
+    if (isset($style['hatch']) && is_array($style['hatch'])) {
+        $h = $style['hatch'];
+        $out['hatch'] = [
+            'angle' => round(fmod((float)($h['angle'] ?? 45) + 360, 180), 1),
+            'spacing' => max(2, min(200, round((float)($h['spacing'] ?? 8), 1))),
+            'width' => max(0.5, min(100, round((float)($h['width'] ?? 2), 1))),
+        ];
+    }
+    return $out ? json_encode($out) : null;
+}
+
+/** Clamp a z0 point; returns [x, y] or null. */
+function dialectMapCleanPoint($p, $margin = 2000) {
+    if (!is_array($p) || count($p) < 2 || !is_numeric($p[0]) || !is_numeric($p[1])) {
+        return null;
+    }
+    return [
+        max(-$margin, min(DIALECT_MAP_CANVAS_W + $margin, round((float)$p[0], 1))),
+        max(-$margin, min(DIALECT_MAP_CANVAS_H + $margin, round((float)$p[1], 1))),
+    ];
+}
+
+/**
+ * Validate and sanitise a labels payload. Coordinates are z0 canvas pixels.
+ * Optional per-label fields: vertical, color, group, rotation (deg), spacing
+ * (extra letter spacing in em), size (multiplier), path (polyline the text
+ * follows), anchor (leader line target) and area_id (bound i_area_list row).
+ */
 function dialectMapCleanLabels($labels) {
     if (!is_array($labels) || count($labels) > 5000) {
         outputJson(['error' => 'Invalid labels'], 400);
@@ -204,31 +244,177 @@ function dialectMapCleanLabels($labels) {
         }
         $text = trim((string)($label['text'] ?? ''));
         $class = (string)($label['class'] ?? 'town');
-        $x = $label['x'] ?? null;
-        $y = $label['y'] ?? null;
-        if ($text === '' || mb_strlen($text) > 500 || !in_array($class, DIALECT_MAP_LABEL_CLASSES, true)
-            || !is_numeric($x) || !is_numeric($y)) {
+        $point = dialectMapCleanPoint([$label['x'] ?? null, $label['y'] ?? null]);
+        if ($text === '' || mb_strlen($text) > 500 || !preg_match('/^[a-z0-9_-]{1,24}$/', $class) || !$point) {
             outputJson(['error' => 'Invalid label fields'], 400);
         }
         $item = [
             'id' => preg_match('/^[A-Za-z0-9_-]{1,40}$/', (string)($label['id'] ?? '')) ? (string)$label['id'] : bin2hex(random_bytes(6)),
             'text' => $text,
             'class' => $class,
-            'x' => max(-2000, min(DIALECT_MAP_CANVAS_W + 2000, round((float)$x, 1))),
-            'y' => max(-2000, min(DIALECT_MAP_CANVAS_H + 2000, round((float)$y, 1))),
+            'x' => $point[0],
+            'y' => $point[1],
         ];
         if (isset($label['group']) && is_string($label['group']) && $label['group'] !== '') {
             $item['group'] = mb_substr($label['group'], 0, 80);
         }
-        if (isset($label['vertical'])) {
-            $item['vertical'] = (bool)$label['vertical'];
+        if (!empty($label['vertical'])) {
+            $item['vertical'] = true;
         }
         if (isset($label['color']) && is_string($label['color']) && preg_match('/^#[0-9a-fA-F]{6}$/', $label['color'])) {
             $item['color'] = strtolower($label['color']);
         }
+        if (isset($label['rotation']) && is_numeric($label['rotation']) && (float)$label['rotation'] != 0) {
+            $item['rotation'] = round(fmod((float)$label['rotation'], 360), 1);
+        }
+        if (isset($label['spacing']) && is_numeric($label['spacing']) && (float)$label['spacing'] != 0) {
+            $item['spacing'] = max(-0.5, min(10, round((float)$label['spacing'], 2)));
+        }
+        if (isset($label['size']) && is_numeric($label['size']) && (float)$label['size'] != 1) {
+            $item['size'] = max(0.2, min(5, round((float)$label['size'], 2)));
+        }
+        if (isset($label['path']) && is_array($label['path'])) {
+            $path = array_values(array_filter(array_map('dialectMapCleanPoint', array_slice($label['path'], 0, 200))));
+            if (count($path) >= 2) {
+                $item['path'] = $path;
+            }
+        }
+        if (isset($label['anchor'])) {
+            $anchor = dialectMapCleanPoint($label['anchor']);
+            if ($anchor) {
+                $item['anchor'] = $anchor;
+            }
+        }
+        if (isset($label['area_id']) && is_numeric($label['area_id']) && (int)$label['area_id'] > 0) {
+            $item['area_id'] = (int)$label['area_id'];
+        }
         $out[] = $item;
     }
     return $out;
+}
+
+/**
+ * Shared label class styles. Font size on screen follows
+ * minPx + (maxPx - minPx) * (1 + tanh((log2(zoom) - center) / width)) / 2.
+ */
+function dialectMapDefaultLabelStyles() {
+    $base = ['center' => -1.9, 'width' => 1.3, 'spread' => false, 'halo' => null, 'minZoom' => -9, 'maxZoom' => 9];
+    return [
+        'major' => ['name' => '片區大字', 'size' => 300, 'weight' => 900, 'minPx' => 8, 'maxPx' => 150, 'priority' => 40, 'spread' => true] + $base,
+        'county' => ['name' => '縣/區/大鎮', 'size' => 120, 'weight' => 700, 'minPx' => 4, 'maxPx' => 60, 'priority' => 30] + $base,
+        'town' => ['name' => '鎮/村', 'size' => 60, 'weight' => 700, 'minPx' => 3, 'maxPx' => 30, 'priority' => 20] + $base,
+        'note' => ['name' => '來源註', 'size' => 40, 'weight' => 700, 'minPx' => 2, 'maxPx' => 20, 'priority' => 10] + $base,
+    ];
+}
+
+function dialectMapLabelStyles(PDO $dbh) {
+    $meta = dialectMapGetMeta($dbh, 'label_styles');
+    return [
+        'seq' => (int)($meta['seq'] ?? 0),
+        'classes' => is_array($meta['classes'] ?? null) && $meta['classes'] ? $meta['classes'] : dialectMapDefaultLabelStyles(),
+    ];
+}
+
+function dialectMapCleanLabelStyles($classes) {
+    if (!is_array($classes) || !$classes || count($classes) > 40) {
+        outputJson(['error' => 'Invalid label styles'], 400);
+    }
+    $num = function ($v, $min, $max, $def) {
+        return is_numeric($v) ? max($min, min($max, round((float)$v, 2))) : $def;
+    };
+    $out = [];
+    foreach ($classes as $id => $c) {
+        if (!is_string($id) || !preg_match('/^[a-z0-9_-]{1,24}$/', $id) || !is_array($c)) {
+            outputJson(['error' => 'Invalid label class'], 400);
+        }
+        $name = trim((string)($c['name'] ?? ''));
+        if ($name === '' || mb_strlen($name) > 40) {
+            outputJson(['error' => 'Invalid label class name'], 400);
+        }
+        $minPx = $num($c['minPx'] ?? null, 0, 400, 4);
+        $halo = null;
+        if (isset($c['halo']) && is_array($c['halo']) && preg_match('/^#[0-9a-fA-F]{6}$/', (string)($c['halo']['color'] ?? ''))) {
+            $halo = ['color' => strtolower($c['halo']['color']), 'width' => $num($c['halo']['width'] ?? null, 0.5, 20, 2)];
+        }
+        $out[$id] = [
+            'name' => $name,
+            'size' => $num($c['size'] ?? null, 4, 4000, 60),
+            'weight' => in_array((int)($c['weight'] ?? 700), [300, 400, 500, 700, 900], true) ? (int)$c['weight'] : 700,
+            'minPx' => $minPx,
+            'maxPx' => max($minPx, $num($c['maxPx'] ?? null, 0, 600, 40)),
+            'center' => $num($c['center'] ?? null, -8, 4, -1.9),
+            'width' => $num($c['width'] ?? null, 0.1, 10, 1.3),
+            'spread' => !empty($c['spread']),
+            'halo' => $halo,
+            'minZoom' => $num($c['minZoom'] ?? null, -9, 9, -9),
+            'maxZoom' => $num($c['maxZoom'] ?? null, -9, 9, 9),
+            'priority' => (int)$num($c['priority'] ?? null, 0, 100, 20),
+        ];
+    }
+    return $out;
+}
+
+// ---------------------------------------------------------------------------
+// Notes (references, to-dos, disputes, remarks)
+// ---------------------------------------------------------------------------
+
+/** {points: [[x,y]...], areas: [[[x,y]...]...]} in z0 px. */
+function dialectMapCleanGeometry($g) {
+    if ($g === null) {
+        return ['points' => [], 'areas' => []];
+    }
+    if (!is_array($g)) {
+        outputJson(['error' => 'Invalid geometry'], 400);
+    }
+    $points = [];
+    foreach (array_slice(is_array($g['points'] ?? null) ? $g['points'] : [], 0, 200) as $p) {
+        $c = dialectMapCleanPoint($p, 0);
+        if ($c) {
+            $points[] = $c;
+        }
+    }
+    $areas = [];
+    $total = 0;
+    foreach (array_slice(is_array($g['areas'] ?? null) ? $g['areas'] : [], 0, 200) as $ring) {
+        if (!is_array($ring)) {
+            continue;
+        }
+        $clean = [];
+        foreach ($ring as $p) {
+            $c = dialectMapCleanPoint($p, 0);
+            if ($c) {
+                $clean[] = [round($c[0]), round($c[1])];
+            }
+        }
+        if (count($clean) >= 3) {
+            $total += count($clean);
+            $areas[] = $clean;
+        }
+    }
+    if ($total > 50000) {
+        outputJson(['error' => 'Area outlines are too detailed'], 400);
+    }
+    return ['points' => $points, 'areas' => $areas];
+}
+
+function dialectMapNoteOut(array $row) {
+    return [
+        'id' => (int)$row['id'],
+        'kind' => $row['kind'],
+        'status' => $row['status'],
+        'title' => $row['title'],
+        'source' => $row['source'],
+        'year' => $row['year'],
+        'pages' => $row['pages'],
+        'body' => $row['body'],
+        'geometry' => json_decode($row['geometry_json'] ?: 'null', true) ?: ['points' => [], 'areas' => []],
+        'version' => (int)$row['version'],
+        'created_by_name' => isset($row['c_nickname']) || isset($row['c_email']) ? dialectMapDisplayName(['nickname' => $row['c_nickname'] ?? null, 'email' => $row['c_email'] ?? null]) : null,
+        'updated_by_name' => isset($row['u_nickname']) || isset($row['u_email']) ? dialectMapDisplayName(['nickname' => $row['u_nickname'] ?? null, 'email' => $row['u_email'] ?? null]) : null,
+        'created_at' => $row['created_at'],
+        'updated_at' => $row['updated_at'],
+        'deleted' => $row['deleted_at'] !== null,
+    ];
 }
 
 // ---------------------------------------------------------------------------

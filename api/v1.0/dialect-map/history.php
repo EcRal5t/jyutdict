@@ -231,10 +231,11 @@ try {
                 } else {
                     $props = dialectMapLayerProps($layer);
                     $dbh->prepare(
-                        'UPDATE `dialect_map_layers` SET `name` = ?, `visible` = ?, `opacity` = ?, `blend_mode` = ?, `note` = ?, `changed_seq` = ? WHERE `id` = ?'
+                        'UPDATE `dialect_map_layers` SET `name` = ?, `visible` = ?, `opacity` = ?, `blend_mode` = ?, `note` = ?, `style_json` = ?, `changed_seq` = ? WHERE `id` = ?'
                     )->execute([
                         $beforeMeta['name'], (int)$beforeMeta['visible'], (int)$beforeMeta['opacity'],
-                        $beforeMeta['blend_mode'], $beforeMeta['note'], $seq, $layerId,
+                        $beforeMeta['blend_mode'], $beforeMeta['note'],
+                        array_key_exists('style', $beforeMeta) ? $beforeMeta['style'] : $layer['style_json'], $seq, $layerId,
                     ]);
                     dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'meta', $label, $props,
                         dialectMapLayerProps(dialectMapLayerRow($dbh, $layerId)));
