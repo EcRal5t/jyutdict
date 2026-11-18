@@ -59,6 +59,9 @@ DirectoryIndex index.html
   RewriteRule ^api/v1\.0/user/comments$ api/v1.0/user/comments.php [L]
   RewriteRule ^api/v1\.0/user/profile$ api/v1.0/user/profile.php [L]
 
+  # API v1.0 Dialect map (collaborative editor + public composite)
+  RewriteRule ^api/v1\.0/dialect-map/(state|lock|layers|tiles|history|comments|composite)$ api/v1.0/dialect-map/$1.php [L]
+
   # API v1.0 Admin
   RewriteRule ^api/v1\.0/admin/audit$ api/v1.0/admin/audit.php [L]
   RewriteRule ^api/v1\.0/admin/common-import$ api/v1.0/admin/common-import.php [L]

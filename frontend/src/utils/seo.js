@@ -30,6 +30,10 @@ export function resolveSeo(route, catalog) {
     meta.title = `${route.name === 'admin' ? '網站管理' : '用戶中心'}｜${catalog.name}`
     meta.noindex = true
   }
+  if (['dialect-map', 'dialect-map-edit'].includes(route.name)) {
+    // Draft pages: hidden from navigation and search until released.
+    meta = { title: `粵語方言地圖｜${catalog.name}`, description: catalog.description, canonical: route.path, noindex: true }
+  }
   if (route.name === 'not-found') meta.noindex = true
   // Search/filter combinations are useful interactions, not separate index entries.
   if (route.path === '/detail' && 'chara' in route.query && typeof route.query.chara !== 'string') meta.noindex = true
