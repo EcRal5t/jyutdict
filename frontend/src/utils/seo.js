@@ -1,6 +1,6 @@
 import { sheetDirectoryPath } from './sheetEntry.js'
 
-export function resolveSeo(route, catalog) {
+export function resolveSeo(route, catalog, serverRobots) {
   const page = catalog.pages[route.path]
   let meta = page ? { ...page, noindex: false } : {
     title: `找不到頁面｜${catalog.name}`, description: catalog.description,
@@ -34,6 +34,8 @@ export function resolveSeo(route, catalog) {
   // Search/filter combinations are useful interactions, not separate index entries.
   if (route.path === '/detail' && 'chara' in route.query && typeof route.query.chara !== 'string') meta.noindex = true
   if (['/sheet', '/pronunciation', '/locations', '/phonology'].includes(route.path) && contentQueryKeys.length) meta.noindex = true
+  // The initial PHP response has already checked the current route against public data.
+  if (serverRobots) meta.noindex = serverRobots.split(',').includes('noindex')
   return { ...meta, url: catalog.origin + meta.canonical }
 }
 

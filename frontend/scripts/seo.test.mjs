@@ -36,6 +36,26 @@ test('private pages and unknown routes cannot inherit indexable home metadata', 
   assert.equal(resolveSeo(route('/locations'), catalog).noindex, false)
 })
 
+test('the reported sheet search is excluded while the canonical sheet is indexable', () => {
+  const search = route('/sheet', { q: '劼', col: '檢', fuzzy: '1', trim: '1' }, 'sheet')
+  assert.equal(resolveSeo(search, catalog).noindex, true)
+  assert.equal(resolveSeo(search, catalog).canonical, '/sheet')
+  assert.equal(resolveSeo(route('/sheet', {}, 'sheet'), catalog).noindex, false)
+})
+
+test('sheet entries and directories keep the server robots directive before the API responds', () => {
+  for (const page of [
+    route('/sheet/entry/030390861753651', {}, 'sheet-entry', { key: '030390861753651' }),
+    route('/sheet/entries', {}, 'sheet-directory'),
+    route('/sheet/entries/2', {}, 'sheet-directory', { page: '2' }),
+  ]) {
+    assert.equal(resolveSeo(page, catalog, 'index,follow,max-image-preview:large').noindex, false)
+    assert.equal(resolveSeo({ ...page, query: { q: '劼' } }, catalog, 'noindex,follow').noindex, true)
+    assert.equal(resolveSeo(page, catalog, 'noindex,follow').noindex, true)
+    assert.equal(resolveSeo(page, catalog).noindex, true)
+  }
+})
+
 test('location canonical preserves one path segment and drops tracking', () => {
   assert.equal(resolveSeo(route('/location-article/廣州', { utm_source: 'share' }, 'location-article', { locationName: '廣州' }), catalog).url,
     'https://jyutdict.org/location-article/%E5%BB%A3%E5%B7%9E')

@@ -201,6 +201,12 @@ const calculateDensityScore = (rowData) => {
 };
 
 let entryRequest = 0;
+const updateEntrySeo = (row, path) => {
+    const meta = sheetEntryMeta(row, seoCatalog.name);
+    const filtered = Object.keys(route.query).some(k => !k.startsWith('utm_') && !['gclid', 'fbclid'].includes(k));
+    updateCurrentSeo({ ...meta, noindex: meta.noindex || filtered }, path);
+};
+
 const loadEntry = async () => {
     const key = route.params.key;
     const path = route.path;
@@ -218,9 +224,7 @@ const loadEntry = async () => {
         if (results.value.length) {
             const row = results.value[0];
             query.value = row['繁'] || '';
-            const meta = sheetEntryMeta(row, seoCatalog.name);
-            const filtered = Object.keys(route.query).some(k => !k.startsWith('utm_') && !['gclid', 'fbclid'].includes(k));
-            updateCurrentSeo({ ...meta, noindex: meta.noindex || filtered }, path);
+            updateEntrySeo(row, path);
             loadCommentCounts();
         } else {
             error.value = '未找到結果。';
@@ -251,11 +255,10 @@ watch(() => route.params.key, (key, previous) => {
     }
 });
 
-// Watch query for external changes (back button)
-watch(() => route.query, (newQ) => {
-    if (newQ.q !== query.value) {
-        // We might not want to auto-search on every route change if it's internal
-    }
+watch(() => route.fullPath, () => {
+    if (route.name !== 'sheet-entry') return;
+    const row = results.value[0];
+    if (row?.['鍵'] === `>${route.params.key}`) updateEntrySeo(row, route.path);
 });
 </script>
 

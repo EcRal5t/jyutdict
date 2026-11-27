@@ -21,6 +21,11 @@ checkSeo(seoPageModel('/missing-page', [], $manifest)['status'] === 404, 'Missin
 checkSeo(seoPageModel('/detail', ['chara' => ['粵']], $manifest)['noindex'], 'Array queries must not crash or be indexed');
 checkSeo(seoPageModel('/detail', ['chara' => '粵', 'areas' => '1,2'], $manifest)['noindex'], 'Filtered entries must not be indexed');
 checkSeo(seoPageModel('/detail', ['chara' => '<script>alert(1)</script>'], $manifest)['noindex'], 'Arbitrary searches must not be indexed');
+$sheet = seoPageModel('/sheet', [], $manifest);
+$sheetSearch = seoPageModel('/sheet', ['q' => '劼', 'col' => '檢', 'fuzzy' => '1', 'trim' => '1'], $manifest);
+checkSeo($sheet['status'] === 200 && !$sheet['noindex'], 'The canonical sheet search page must be indexable');
+checkSeo($sheetSearch['status'] === 200 && $sheetSearch['noindex'] && $sheetSearch['canonical'] === '/sheet', 'The reported sheet search URL must remain a non-indexable variant');
+checkSeo(strpos(seoRenderHead($sheetSearch, $manifest), 'name="robots" content="noindex,follow" data-server-rendered') !== false, 'The server robots directive must be available to the client');
 $page = $home;
 $page['title'] = '</title><script>alert(1)</script>';
 $head = seoRenderHead($page, $manifest);
