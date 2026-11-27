@@ -240,7 +240,7 @@ function seoRenderHead(array $page, array $manifest) {
     $url = $manifest['origin'] . $page['canonical'];
     $head = '<title>' . seoEscape($page['title']) . '</title>' . "\n";
     foreach (['description' => $page['description'], 'robots' => $page['noindex'] ? 'noindex,follow' : 'index,follow,max-image-preview:large', 'twitter:card' => 'summary', 'twitter:title' => $page['title'], 'twitter:description' => $page['description']] as $name => $content) {
-        $head .= '<meta name="' . $name . '" content="' . seoEscape($content) . '">' . "\n";
+        $head .= '<meta name="' . $name . '" content="' . seoEscape($content) . '"' . ($name === 'robots' ? ' data-server-rendered' : '') . '>' . "\n";
     }
     foreach (['og:title' => $page['title'], 'og:description' => $page['description'], 'og:url' => $url, 'og:type' => 'website', 'og:locale' => 'zh_HK', 'og:site_name' => $manifest['name']] as $name => $content) {
         $head .= '<meta property="' . $name . '" content="' . seoEscape($content) . '">' . "\n";
