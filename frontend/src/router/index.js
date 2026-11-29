@@ -81,7 +81,6 @@ const router = createRouter({
         },
 
         {
-            // Draft: not linked from the navigation yet.
             path: '/dialect-map',
             name: 'dialect-map',
             component: () => import('../views/DialectMapView.vue')

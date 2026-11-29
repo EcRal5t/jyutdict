@@ -31,7 +31,6 @@ export function resolveSeo(route, catalog, serverRobots) {
     meta.noindex = true
   }
   if (['dialect-map', 'dialect-map-edit'].includes(route.name)) {
-    // Draft pages: hidden from navigation and search until released.
     meta = { title: `粵語方言地圖｜${catalog.name}`, description: catalog.description, canonical: route.path, noindex: true }
   }
   if (route.name === 'not-found') meta.noindex = true

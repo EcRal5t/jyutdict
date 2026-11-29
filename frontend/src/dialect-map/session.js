@@ -3,7 +3,7 @@
  * public composite export.
  */
 import api from '@/api/dialectMap.js';
-import { TILE, BACKGROUND, DATA_BASE, LABEL_CLASSES } from './constants.js';
+import { TILE, BACKGROUND, LABEL_CLASSES } from './constants.js';
 import { makeCanvas, TileStore } from './tileStore.js';
 import { buildLayerTree, Compositor } from './compositor.js';
 import { BASEMAP_STYLES } from './basemap.js';
@@ -551,29 +551,9 @@ export class Session {
     }
 }
 
-let sealPromise = null;
-function loadSeal() {
-    if (!sealPromise) {
-        sealPromise = Promise.all([
-            fetch(`${DATA_BASE}/fixed.json`).then((r) => {
-                if (!r.ok) throw new Error('公開圖圖章設定載入失敗');
-                return r.json();
-            }),
-            fetch(`${DATA_BASE}/seal.png`).then((r) => {
-                if (!r.ok) throw new Error('公開圖圖章載入失敗');
-                return r.blob();
-            }),
-        ]).then(async ([fixed, seal]) => [fixed, await createImageBitmap(seal)]).catch((err) => {
-            sealPromise = null;
-            throw err;
-        });
-    }
-    return sealPromise;
-}
-
 /**
  * Render the public composite at the old map's size (z0 / 4 = display level 2):
- * background, paint tree, basemap (multiply), labels, seal, date, attribution.
+ * background, paint tree, basemap (multiply), labels, date and attribution.
  */
 export async function renderComposite(basemap, snapshot, onProgress) {
     const [W, H] = snapshot.canvas.composite;
@@ -630,8 +610,6 @@ export async function renderComposite(basemap, snapshot, onProgress) {
         collide: true, minPx: 0, classes: snapshot.label_styles ?? LABEL_CLASSES,
     });
     onProgress?.(0.7);
-    const [fixed, seal] = await loadSeal();
-    ctx.drawImage(seal, fixed.seal.x, fixed.seal.y, fixed.seal.w, fixed.seal.h);
     const now = new Date();
     const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     ctx.font = '700 22px "Noto Serif HK", "Noto Serif TC", serif';

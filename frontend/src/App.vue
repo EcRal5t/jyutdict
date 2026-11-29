@@ -135,6 +135,7 @@ const articleMenuItems = [
 ]
 const toolMenuItems = [
     { label: '相似音系測試', path: '/phonology' },
+    { label: '方言地圖', path: '/dialect-map' },
 ]
 const isGroupActive = (items) => items.some(item => route.path === item.path || route.path.startsWith(`${item.path}/`))
 const externalLinks = [

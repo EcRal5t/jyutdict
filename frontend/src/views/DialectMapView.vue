@@ -1,7 +1,10 @@
 <script setup>
 import { onMounted, ref } from 'vue';
+import { RouterLink } from 'vue-router';
 import api from '@/api/dialectMap.js';
+import { useAuthStore } from '@/stores/auth.js';
 
+const auth = useAuthStore();
 const info = ref(null);
 const error = ref(null);
 const full = ref(false);
@@ -17,7 +20,11 @@ onMounted(async () => {
 
 <template>
     <div class="container mx-auto px-4 py-6 flex flex-col gap-3">
-        <h1 class="text-2xl font-bold font-serif border-l-4 border-accent pl-3">粵語方言地圖</h1>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+            <h1 class="text-2xl font-bold font-serif border-l-4 border-accent pl-3">粵語方言地圖</h1>
+            <RouterLink v-if="auth.isAdmin" to="/dialect-map/edit"
+                class="jd-btn-ghost px-2.5 py-1 text-sm font-bold">編輯地圖</RouterLink>
+        </div>
         <p v-if="error" class="text-gray-500">{{ error }}</p>
         <p v-else-if="info && !info.updated_at" class="text-gray-500">地圖尚未發佈。</p>
         <template v-else-if="info">
@@ -27,7 +34,6 @@ onMounted(async () => {
                 <button type="button" class="px-2 py-1 border border-gray-400 hover:border-accent hover:text-accent" @click="full = !full">
                     {{ full ? '適合寬度' : '原始大小' }}
                 </button>
-                <a :href="info.url" target="_blank" rel="noopener" class="underline">開啟圖片</a>
             </div>
             <div class="border border-gray-300 dark:border-slate-700 shadow-[4px_4px_0_rgba(0,0,0,0.08)] overflow-auto max-h-[80vh] bg-[#c7b394]">
                 <img :src="info.url" :width="info.width" :height="info.height" alt="粵語方言分區地圖"
