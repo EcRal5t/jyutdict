@@ -80,6 +80,19 @@ const router = createRouter({
             component: () => import('../views/LocationPhonologyView.vue'),
         },
 
+        {
+            // Draft: not linked from the navigation yet.
+            path: '/dialect-map',
+            name: 'dialect-map',
+            component: () => import('../views/DialectMapView.vue')
+        },
+        {
+            path: '/dialect-map/edit',
+            name: 'dialect-map-edit',
+            component: () => import('../views/DialectMapEditorView.vue'),
+            meta: { requiresAuth: true, requiresRole: 'admin' }
+        },
+
         // ===== 404 保持最后 =====
         {
             path: '/:pathMatch(.*)*',
