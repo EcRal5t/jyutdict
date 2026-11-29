@@ -1,0 +1,91 @@
+{
+ "version": 1,
+ "canvas": [
+  22108,
+  14640
+ ],
+ "bytes": 2064020,
+ "classes": [
+  {
+   "name": "coast",
+   "lines": 5655,
+   "points": 36309,
+   "counts_offset": 0,
+   "starts_offset": 22620,
+   "deltas_offset": 67860
+  },
+  {
+   "name": "adm2",
+   "lines": 546,
+   "points": 5725,
+   "counts_offset": 190476,
+   "starts_offset": 192660,
+   "deltas_offset": 197028
+  },
+  {
+   "name": "adm4",
+   "lines": 1629,
+   "points": 17405,
+   "counts_offset": 217744,
+   "starts_offset": 224260,
+   "deltas_offset": 237292
+  },
+  {
+   "name": "adm5",
+   "lines": 2100,
+   "points": 25053,
+   "counts_offset": 300396,
+   "starts_offset": 308796,
+   "deltas_offset": 325596
+  },
+  {
+   "name": "adm6",
+   "lines": 14426,
+   "points": 111550,
+   "counts_offset": 417408,
+   "starts_offset": 475112,
+   "deltas_offset": 590520
+  },
+  {
+   "name": "adm8",
+   "lines": 8785,
+   "points": 62103,
+   "counts_offset": 979016,
+   "starts_offset": 1014156,
+   "deltas_offset": 1084436
+  },
+  {
+   "name": "river1",
+   "lines": 2444,
+   "points": 8612,
+   "counts_offset": 1297708,
+   "starts_offset": 1307484,
+   "deltas_offset": 1327036
+  },
+  {
+   "name": "river2",
+   "lines": 5940,
+   "points": 19307,
+   "counts_offset": 1351708,
+   "starts_offset": 1375468,
+   "deltas_offset": 1422988
+  },
+  {
+   "name": "river3",
+   "lines": 10051,
+   "points": 31028,
+   "counts_offset": 1476456,
+   "starts_offset": 1516660,
+   "deltas_offset": 1597068
+  },
+  {
+   "name": "river4",
+   "lines": 18334,
+   "points": 59093,
+   "counts_offset": 1680976,
+   "starts_offset": 1754312,
+   "deltas_offset": 1900984
+  }
+ ],
+ "attribution": "\u00a9 OpenStreetMap contributors (ODbL); HydroRIVERS \u00a9 WWF/HydroSHEDS"
+}

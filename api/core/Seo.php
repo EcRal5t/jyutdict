@@ -122,6 +122,11 @@ function seoPageModel($path, array $query, array $manifest) {
         'canonical' => $path, 'html' => '<h1>找不到頁面</h1><p>此頁面不存在。</p>', 'status' => 404,
     ];
     $page += ['status' => 200, 'noindex' => false];
+    if (in_array($path, ['/dialect-map', '/dialect-map/edit'], true)) {
+        // Draft pages: reachable but not indexed until released.
+        $page = ['title' => '粵語方言地圖｜' . $manifest['name'], 'description' => '泛粵大典粵語方言地圖。', 'canonical' => $path,
+                 'html' => '<h1>粵語方言地圖</h1>', 'status' => 200, 'noindex' => true];
+    }
     if (in_array($path, ['/admin', '/user'], true)) {
         $page = ['title' => '帳戶與管理｜' . $manifest['name'], 'description' => '泛粵大典帳戶頁面。', 'canonical' => $path,
                  'html' => '<h1>帳戶與管理</h1><p>此功能需要登入。</p>', 'status' => 200, 'noindex' => true];

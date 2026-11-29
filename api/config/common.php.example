@@ -8,3 +8,9 @@
  */
 define('COMMON_ENTRIES_READ_MODE', 'legacy');
 
+
+/**
+ * Durable storage for the collaborative dialect map (tile PNGs, composite).
+ * Must be writable by PHP and outside the document root, e.g. on the /data disk.
+ */
+define('DIALECT_MAP_STORAGE_DIR', '/data/jyutdict/dialect-map');
