@@ -58,26 +58,28 @@ function dialectMapHistoryOut(array $row) {
     ];
 }
 
-/** Tile hash of a layer plane right after revision $revId. */
-function dialectMapHistoryTileAt(PDO $dbh, $layerId, $plane, $x, $y, $revId) {
+/** Read both the checkpoint and current pointers for every tile changed since it. */
+function dialectMapHistoryChangedTiles(PDO $dbh, $layerId, $revId) {
     $stmt = $dbh->prepare(
-        'SELECT `new_hash` FROM `dialect_map_tile_history`
-         WHERE `layer_id` = ? AND `plane` = ? AND `x` = ? AND `y` = ? AND `revision_id` <= ?
-         ORDER BY `revision_id` DESC LIMIT 1'
+        "SELECT later.plane, later.x, later.y,
+                CASE WHEN prior.revision_id IS NULL THEN later.old_hash ELSE prior.new_hash END,
+                NULLIF(current_tile.hash, '')
+         FROM (
+             SELECT plane, x, y,
+                    MIN(CASE WHEN revision_id > ? THEN revision_id END) AS next_id,
+                    MAX(CASE WHEN revision_id <= ? THEN revision_id END) AS prior_id
+             FROM dialect_map_tile_history WHERE layer_id = ?
+             GROUP BY plane, x, y HAVING next_id IS NOT NULL
+         ) AS h
+         JOIN dialect_map_tile_history AS later ON later.revision_id = h.next_id
+             AND later.plane = h.plane AND later.x = h.x AND later.y = h.y
+         LEFT JOIN dialect_map_tile_history AS prior ON prior.revision_id = h.prior_id
+             AND prior.plane = h.plane AND prior.x = h.x AND prior.y = h.y
+         LEFT JOIN dialect_map_tiles AS current_tile ON current_tile.layer_id = ? AND current_tile.z = 0
+             AND current_tile.plane = h.plane AND current_tile.x = h.x AND current_tile.y = h.y"
     );
-    $stmt->execute([(int)$layerId, (int)$plane, (int)$x, (int)$y, (int)$revId]);
-    $row = $stmt->fetch(PDO::FETCH_NUM);
-    if ($row) {
-        return $row[0];
-    }
-    $stmt = $dbh->prepare(
-        'SELECT `old_hash` FROM `dialect_map_tile_history`
-         WHERE `layer_id` = ? AND `plane` = ? AND `x` = ? AND `y` = ? AND `revision_id` > ?
-         ORDER BY `revision_id` ASC LIMIT 1'
-    );
-    $stmt->execute([(int)$layerId, (int)$plane, (int)$x, (int)$y, (int)$revId]);
-    $row = $stmt->fetch(PDO::FETCH_NUM);
-    return $row ? $row[0] : null;
+    $stmt->execute([$revId, $revId, $layerId, $layerId]);
+    return $stmt->fetchAll(PDO::FETCH_NUM);
 }
 
 function dialectMapRevisionPart(array $rev, $side, $part) {
@@ -134,16 +136,16 @@ function dialectMapRevertLabels(array $current, array $before, array $after, arr
     return array_values($labels);
 }
 
-function dialectMapHistoryWriteLayer(PDO $dbh, $layerId, array $checkpoint, array $previous, $seq) {
+function dialectMapHistoryWriteLayer(PDO $dbh, $layerId, array $checkpoint, array $previous, $seq, $userId, $sessionKey) {
     $p = $checkpoint['props'];
     $parentId = dialectMapLayerParent($dbh, $p['parent_id'], $layerId);
     if ($parentId !== $previous['parent_id'] || $p['position'] !== $previous['position']) {
-        $stmt = $dbh->prepare(
-            'SELECT COUNT(*) FROM `dialect_map_layers` WHERE `deleted_at` IS NULL AND `id` <> ?
-             AND `position` < ? AND `parent_id` <=> ?'
-        );
-        $stmt->execute([$layerId, $p['position'], $parentId]);
-        dialectMapLayersPlace($dbh, $layerId, $parentId, (int)$stmt->fetchColumn(), $seq);
+        if ($parentId !== $previous['parent_id']) {
+            $old = dialectMapLayersSiblings($dbh, $previous['parent_id'], $layerId);
+            dialectMapLayersOrder($dbh, $old, $previous['parent_id'], $layerId, $seq, $userId, $sessionKey);
+        }
+        // Position is the ordinal slot (10, 20, ...), even if a current sibling occupies it.
+        dialectMapLayersPlace($dbh, $layerId, $parentId, intdiv($p['position'], 10) - 1, $seq, $userId, $sessionKey);
         $p['position'] = (int)dialectMapLayerRow($dbh, $layerId)['position'];
     }
     $dbh->prepare(
@@ -273,6 +275,9 @@ try {
         }
         $dbh->prepare('UPDATE `dialect_map_layers` SET `deleted_at` = NULL, `deleted_by` = NULL, `parent_id` = ?, `changed_seq` = ? WHERE `id` = ?')
             ->execute([$parentId === null ? null : (int)$parentId, $seq, $layerId]);
+        $position = (int)dialectMapLayerRow($dbh, $layerId)['position'];
+        dialectMapLayersPlace($dbh, $layerId, $parentId === null ? null : (int)$parentId,
+            intdiv($position, 10) - 1, $seq, $userId, null);
         // Tile rows must be re-announced to clients that dropped the layer.
         $dbh->prepare('UPDATE `dialect_map_tiles` SET `changed_seq` = ? WHERE `layer_id` = ?')->execute([$seq, $layerId]);
         dialectMapCreateRevision($dbh, $layerId, $userId, null, 'undelete', null, null,
@@ -312,10 +317,16 @@ try {
             if (isset($before['labels']) && $oldLabels !== null && $newLabels !== null) {
                 $after['labels'] = dialectMapRevertLabels($before['labels'], $oldLabels, $newLabels, $result['skipped_labels']);
             }
-            $stmt = $dbh->prepare('SELECT `plane`, `x`, `y`, `old_hash`, `new_hash` FROM `dialect_map_tile_history` WHERE `revision_id` = ?');
+            $stmt = $dbh->prepare(
+                "SELECT h.plane, h.x, h.y, h.old_hash, h.new_hash, NULLIF(t.hash, '')
+                 FROM dialect_map_tile_history AS h
+                 LEFT JOIN dialect_map_tiles AS t ON t.layer_id = h.layer_id
+                     AND t.plane = h.plane AND t.z = 0 AND t.x = h.x AND t.y = h.y
+                 WHERE h.revision_id = ?"
+            );
             $stmt->execute([$revId]);
-            foreach ($stmt->fetchAll(PDO::FETCH_NUM) as [$plane, $x, $y, $old, $new]) {
-                if (dialectMapCurrentTileHash($dbh, $layerId, $plane, 0, $x, $y) !== $new) {
+            foreach ($stmt->fetchAll(PDO::FETCH_NUM) as [$plane, $x, $y, $old, $new, $current]) {
+                if ($current !== $new) {
                     $result['skipped'][] = [(int)$plane, (int)$x, (int)$y];
                 } else {
                     $byPlane[(int)$plane][] = [(int)$x, (int)$y, $old];
@@ -332,13 +343,8 @@ try {
             if (isset($before['labels'])) {
                 $after['labels'] = dialectMapHistoryPartAt($dbh, $layerId, $revId, 'labels') ?? $before['labels'];
             }
-            $stmt = $dbh->prepare(
-                'SELECT DISTINCT `plane`, `x`, `y` FROM `dialect_map_tile_history` WHERE `layer_id` = ? AND `revision_id` > ?'
-            );
-            $stmt->execute([$layerId, $revId]);
-            foreach ($stmt->fetchAll(PDO::FETCH_NUM) as [$plane, $x, $y]) {
-                $hash = dialectMapHistoryTileAt($dbh, $layerId, $plane, $x, $y, $revId);
-                if (dialectMapCurrentTileHash($dbh, $layerId, $plane, 0, $x, $y) !== $hash) {
+            foreach (dialectMapHistoryChangedTiles($dbh, $layerId, $revId) as [$plane, $x, $y, $hash, $current]) {
+                if ($current !== $hash) {
                     $byPlane[(int)$plane][] = [(int)$x, (int)$y, $hash];
                 }
             }
@@ -364,7 +370,7 @@ try {
             outputJson($result);
         }
         dialectMapCloseOpenRevisions($dbh, $layerId, $sessionKey);
-        $updated = dialectMapHistoryWriteLayer($dbh, $layerId, $after, $before['props'], $seq);
+        $updated = dialectMapHistoryWriteLayer($dbh, $layerId, $after, $before['props'], $seq, $userId, $sessionKey);
         $after = dialectMapLayerCheckpoint($updated);
         $kind = $action === 'revert' ? 'revert' : 'restore';
         $id = dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, $kind, $message, $before, $after);

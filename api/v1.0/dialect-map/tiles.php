@@ -7,6 +7,7 @@
  *           empty JSON ["x,y", ...] — tiles that became empty,
  *           files t_{x}_{y} — 512x512 PNG
  * The upload merges into the tab's open autosave revision.
+ * action=stage_merge stores the PNGs and returns [x,y,hash] without changing the map.
  */
 
 require_once __DIR__ . '/../../core/db.php';
@@ -17,23 +18,16 @@ require_once __DIR__ . '/../../middleware/csrf.php';
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
 if ($method === 'GET') {
-    // Content-addressed and unguessable; still limited to editors.
-    require_once __DIR__ . '/../../core/session.php';
-    startAppSession();
-    $role = (string)($_SESSION['user_role'] ?? '');
-    $loggedIn = isset($_SESSION['user_id']);
+    header('Cache-Control: private, no-cache');
+    header('Content-Type: application/json; charset=utf-8');
+    dialectMapRequireEditor();
     session_write_close();
-    if (!$loggedIn || !in_array($role, ['admin', 'owner'], true)) {
-        header('Content-Type: application/json; charset=utf-8');
-        outputJson(['error' => 'Forbidden'], 403);
-    }
+    header('Cache-Control: private, no-cache');
     $hash = (string)($_GET['h'] ?? '');
     if (!dialectMapIsHash($hash) || !is_file($path = dialectMapBlobPath($hash))) {
-        header('Content-Type: application/json; charset=utf-8');
         outputJson(['error' => 'Tile not found'], 404);
     }
     header('Content-Type: image/png');
-    header('Cache-Control: private, max-age=31536000, immutable');
     header('ETag: "' . $hash . '"');
     if (trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? ''), '"') === $hash) {
         http_response_code(304);
@@ -60,6 +54,7 @@ $plane = (int)($_POST['plane'] ?? 0);
 $sessionKey = dialectMapSessionKey($_POST['session_key'] ?? null);
 $base = json_decode((string)($_POST['base'] ?? '{}'), true);
 $empty = json_decode((string)($_POST['empty'] ?? '[]'), true);
+$stageMerge = ($_POST['action'] ?? '') === 'stage_merge';
 if (!in_array($plane, [0, 1], true) || !is_array($base) || !is_array($empty)) {
     outputJson(['error' => 'Invalid upload fields'], 400);
 }
@@ -90,7 +85,8 @@ foreach ($base as $key => $hash) {
     $expectedByTile[$tileKey] = $hash === '' ? null : $hash;
 }
 
-// Store blobs before taking any row locks.
+// Keep prepared blobs live until their pointers commit, or until the staging response.
+$blobLock = dialectMapBlobLock(LOCK_SH);
 $changes = [];
 foreach ($_FILES as $field => $file) {
     if (!preg_match('/^t_\d+_\d+$/', $field)) {
@@ -104,7 +100,7 @@ foreach ($_FILES as $field => $file) {
     if (!dialectMapValidTilePng($bytes)) {
         outputJson(['error' => "Tile {$x},{$y} is not a 512x512 PNG"], 400);
     }
-    $changes["{$x},{$y}"] = [$x, $y, dialectMapPutBlob($bytes)];
+    $changes["{$x},{$y}"] = [$x, $y, dialectMapPutBlob($bytes, $stageMerge)];
 }
 foreach ($empty as $key) {
     [$x, $y] = $parseKey($key);
@@ -123,16 +119,19 @@ if (array_diff_key($expectedByTile, $changes) || array_diff_key($changes, $expec
 }
 
 try {
-    $seq = dialectMapBeginChange($dbh);
-    $layer = dialectMapLayerRow($dbh, $layerId, true);
+    if ($stageMerge) {
+        dialectMapRequireLock($dbh, $layerId, $userId, $sessionKey, false);
+        outputJson(['ok' => true, 'tiles' => array_values($changes)]);
+    }
+    dialectMapRequireLock($dbh, $layerId, $userId, $sessionKey, false);
+    dialectMapBeginSnapshot($dbh);
+    $layer = dialectMapLayerRow($dbh, $layerId);
     if (!in_array($layer['kind'], ['paint', 'doubt'], true) && $plane === 0) {
         outputJson(['error' => 'This layer has no pixels'], 400);
     }
     if ($plane === 1 && !(int)$layer['has_mask']) {
         outputJson(['error' => 'This layer has no mask'], 400);
     }
-    dialectMapRequireLock($dbh, $layerId, $userId, $sessionKey);
-
     // The lock makes conflicts unlikely; a mismatch means the client is stale
     // (e.g. the lock was taken over and given back meanwhile).
     $conflicts = [];
@@ -147,9 +146,18 @@ try {
         $dbh->rollBack();
         outputJson(['error' => 'Tiles changed on the server', 'code' => 'STALE_TILES', 'current' => $conflicts], 409);
     }
+    $pyramid = dialectMapPrepareTileChanges($dbh, $layer, $plane, $changes);
+    $dbh->commit();
 
+    $seq = dialectMapBeginChange($dbh);
+    $currentLayer = dialectMapLayerRow($dbh, $layerId, true);
+    dialectMapRequireLock($dbh, $layerId, $userId, $sessionKey);
+    if ($currentLayer['changed_seq'] !== $layer['changed_seq']) {
+        $dbh->rollBack();
+        outputJson(['error' => 'Layer changed during tile preparation', 'code' => 'TILES_RETRY'], 409);
+    }
     $revisionId = dialectMapPaintRevision($dbh, $layerId, $userId, $sessionKey);
-    $count = dialectMapApplyTiles($dbh, $layer, $plane, array_values($changes), $revisionId, $seq);
+    $count = dialectMapApplyTiles($dbh, $layer, $plane, array_values($changes), $revisionId, $seq, $pyramid);
     dialectMapTouchLayer($dbh, $layerId, $seq);
     $stmt = $dbh->prepare(
         "SELECT `plane`, `z`, `x`, `y`, `hash` FROM `dialect_map_tiles` WHERE `layer_id` = ? AND `changed_seq` = ?"

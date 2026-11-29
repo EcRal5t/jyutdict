@@ -142,50 +142,61 @@ if ($apply) {
 // 2. Blob GC
 // ---------------------------------------------------------------------------
 
-$referenced = [];
-foreach ($dbh->query("SELECT DISTINCT `hash` FROM `dialect_map_tiles` WHERE `hash` <> ''", PDO::FETCH_COLUMN, 0) as $h) {
-    $referenced[$h] = true;
-}
-foreach ($dbh->query('SELECT DISTINCT `old_hash` FROM `dialect_map_tile_history` WHERE `old_hash` IS NOT NULL', PDO::FETCH_COLUMN, 0) as $h) {
-    $referenced[$h] = true;
-}
-foreach ($dbh->query('SELECT DISTINCT `new_hash` FROM `dialect_map_tile_history` WHERE `new_hash` IS NOT NULL', PDO::FETCH_COLUMN, 0) as $h) {
-    $referenced[$h] = true;
-}
-$composite = dialectMapGetMeta($dbh, 'composite');
-if ($composite && !empty($composite['hash'])) {
-    $referenced[$composite['hash']] = true;
-}
-
 $root = dialectMapStorageDir() . '/blobs';
 $cutoff = time() - 86400;
-$orphans = 0;
-$bytes = 0;
+$candidates = [];
 if (is_dir($root)) {
     foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS)) as $file) {
         $name = $file->getFilename();
-        if (!preg_match('/^([0-9a-f]{40})\.png$/', $name, $m)) {
-            // Leftover temp files from interrupted writes.
-            if (substr($name, -4) === '.tmp' && $file->getMTime() < $cutoff) {
-                $orphans++;
-                $bytes += $file->getSize();
-                if ($apply) {
-                    @unlink($file->getPathname());
-                }
-            }
-            continue;
-        }
-        if (isset($referenced[$m[1]]) || $file->getMTime() >= $cutoff) {
-            continue;
-        }
-        $orphans++;
-        $bytes += $file->getSize();
-        if ($apply) {
-            @unlink($file->getPathname());
+        if ($file->getMTime() >= $cutoff) continue;
+        if (preg_match('/^([0-9a-f]{40})\.png$/', $name, $m) || substr($name, -4) === '.tmp') {
+            $candidates[$file->getPathname()] = $m[1] ?? null;
         }
     }
 }
-printf("Blobs: %d referenced, %d unreferenced (%.1f MB)%s\n", count($referenced), $orphans, $bytes / 1048576, $apply ? ' deleted' : '');
+
+$orphans = 0;
+$bytes = 0;
+$referenced = [];
+if ($candidates || !$apply) {
+    if ($apply) {
+        $blobLock = dialectMapBlobLock(LOCK_EX);
+        $dbh->beginTransaction();
+        dialectMapClock($dbh, 'changes', true);
+    }
+    try {
+        foreach ($dbh->query(
+            "SELECT `hash` FROM `dialect_map_tiles` WHERE `hash` <> ''
+             UNION SELECT `old_hash` FROM `dialect_map_tile_history` WHERE `old_hash` IS NOT NULL
+             UNION SELECT `new_hash` FROM `dialect_map_tile_history` WHERE `new_hash` IS NOT NULL",
+            PDO::FETCH_COLUMN,
+            0
+        ) as $hash) {
+            $referenced[$hash] = true;
+        }
+        $composite = dialectMapGetMeta($dbh, 'composite');
+        if (!empty($composite['hash'])) $referenced[$composite['hash']] = true;
+
+        foreach ($candidates as $path => $hash) {
+            clearstatcache(true, $path);
+            if (($hash !== null && isset($referenced[$hash])) || !is_file($path) || filemtime($path) >= $cutoff) {
+                continue;
+            }
+            $size = filesize($path);
+            if (!$apply || @unlink($path)) {
+                $orphans++;
+                $bytes += $size;
+            }
+        }
+        if ($apply) $dbh->commit();
+    } finally {
+        if ($apply) {
+            if ($dbh->inTransaction()) $dbh->rollBack();
+            fclose($blobLock);
+        }
+    }
+}
+printf("Blobs: %d unreferenced (%.1f MB)%s\n", $orphans, $bytes / 1048576, $apply ? ' deleted' : '');
 
 // ---------------------------------------------------------------------------
 // 3. Abandoned composite uploads

@@ -29,7 +29,8 @@ function csrfToken() {
 }
 
 export function tileUrl(hash) {
-    return `${BASE}/tiles?h=${hash}`;
+    // Existing browsers may still have the old immutable URL cached.
+    return `${BASE}/tiles?h=${hash}&rev=private`;
 }
 
 export const compositeUrl = `${BASE}/composite`;

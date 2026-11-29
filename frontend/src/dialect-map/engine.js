@@ -59,6 +59,7 @@ function boxBlurPremul(data, w, h, r) {
 }
 
 const MAX_UNDO = 40;
+const MAX_UNDO_BYTES = 128 * 1024 * 1024;
 const MIN_ZOOM = 1 / 48;
 const MAX_ZOOM = 4;
 
@@ -677,7 +678,7 @@ export class MapEngine {
             this.gesture = { kind: 'pan', last: [e.clientX, e.clientY] };
             return;
         }
-        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        if (this.busy || this.pendingEdits.size || (e.button !== 0 && e.pointerType === 'mouse')) return;
         const [x, y] = this.toCanvas(e.clientX, e.clientY);
         if (e.shiftKey && BRUSH_TOOLS.includes(tool.name)) {
             this.gesture = { kind: 'resize', startX: e.clientX, startY: e.clientY, size0: tool.size, anchor: [x, y] };
@@ -756,8 +757,7 @@ export class MapEngine {
         if (g.kind === 'stroke') {
             this.finishStroke(true);
         } else if (g.kind === 'filter') {
-            const edit = this.painter.endFilter();
-            if (edit) edit.restore('before');
+            this.painter.endFilter(true);
         }
         this.lasso = null;
         this.gradientLine = null;
@@ -907,12 +907,9 @@ export class MapEngine {
     }
 
     finishStroke(cancel = false) {
-        const finished = this.painter.endStroke();
+        const finished = this.painter.endStroke(cancel);
         if (!finished) return;
-        const pending = finished.then((edit) => {
-            if (cancel) edit?.restore('before');
-            else this.pushUndo(edit);
-        }).catch((err) => this.host.onStatus?.(err.message))
+        const pending = finished.then((edit) => this.pushUndo(edit)).catch((err) => this.host.onStatus?.(err.message))
             .finally(() => this.pendingEdits.delete(pending));
         this.pendingEdits.add(pending);
     }
@@ -973,44 +970,48 @@ export class MapEngine {
     pushUndo(edit) {
         if (!edit) return;
         this.undoStack.push(edit);
-        if (this.undoStack.length > MAX_UNDO) this.undoStack.shift();
+        let bytes = this.undoStack.reduce((sum, entry) => sum + (entry.bytes ?? 0), 0);
+        while (this.undoStack.length > MAX_UNDO || bytes > MAX_UNDO_BYTES) {
+            bytes -= this.undoStack.shift().bytes ?? 0;
+        }
         this.redoStack = [];
         this.host.onEdit?.(edit);
     }
 
     undo() {
-        const edit = this.undoStack.pop();
-        if (!edit) return;
-        if (!this.host.canUndo?.(edit)) {
-            this.undoStack.push(edit);
-            this.host.onStatus?.('該圖層已不在你的編輯鎖下，不能撤銷');
-            return;
-        }
-        if (edit.undo) edit.undo();
-        else edit.restore('before');
-        this.redoStack.push(edit);
-        this.host.onEdit?.(edit);
-        this.requestRender();
+        this.restoreEdit(this.undoStack, this.redoStack, 'before');
     }
 
     redo() {
-        const edit = this.redoStack.pop();
+        this.restoreEdit(this.redoStack, this.undoStack, 'after');
+    }
+
+    restoreEdit(from, to, side) {
+        if (this.pendingEdits.size || this.gesture || this.busy) return;
+        const edit = from.at(-1);
         if (!edit) return;
-        if (!this.host.canUndo?.(edit)) {
-            this.redoStack.push(edit);
+        const canRestore = () => from.at(-1) === edit && this.host.canUndo?.(edit);
+        if (!canRestore()) {
+            this.host.onStatus?.('該圖層已不在你的編輯鎖下，不能撤銷');
             return;
         }
-        if (edit.redo) edit.redo();
-        else edit.restore('after');
-        this.undoStack.push(edit);
-        this.host.onEdit?.(edit);
-        this.requestRender();
+        this.runBusy(async () => {
+            const localAction = side === 'before' ? edit.undo : edit.redo;
+            if (localAction) localAction();
+            else if (!await edit.restore(side, canRestore)) return;
+            from.pop();
+            to.push(edit);
+            this.host.onEdit?.(edit);
+        });
     }
 
     /** Drop undo entries for a layer (lock lost / layer reloaded). */
     forgetLayer(layerId) {
-        this.undoStack = this.undoStack.filter((e) => e.layerId !== layerId);
-        this.redoStack = this.redoStack.filter((e) => e.layerId !== layerId);
+        for (const stack of [this.undoStack, this.redoStack]) {
+            for (let i = stack.length - 1; i >= 0; i--) {
+                if (stack[i].layerId === layerId) stack.splice(i, 1);
+            }
+        }
     }
 
     pick(x, y) {
@@ -1436,16 +1437,18 @@ export class MapEngine {
 
     /**
      * Draw layer `src` (with its mask, opacity and blend mode) into layer
-     * `dst` tile by tile. Not undoable locally (use history); afterChunk()
-     * lets the caller save and free memory between batches.
+     * `dst` tile by tile. Stage encoded results without touching editable
+     * canvases or published pointers.
      */
-    async mergeLayer(src, dst, { onProgress, afterChunk } = {}) {
+    async mergeLayer(src, dst, { onProgress, stage }) {
         const tiles = this.store.z0Tiles(src.id, 0);
         const tmp = makeCanvas();
         const tctx = tmp.getContext('2d');
+        const out = makeCanvas();
+        const ctx = out.getContext('2d');
+        const staged = [];
+        let batch = [];
         const load = async (l, p, x, y) => {
-            const ed = this.store.editableEntry(l, p, x, y);
-            if (ed) return ed.canvas;
             const h = this.store.hash(l, p, 0, x, y);
             if (!h) return null;
             const image = await this.store.loadImage(h);
@@ -1472,21 +1475,26 @@ export class MapEngine {
                     }
                 }
                 if (visible) {
-                    const ed = await this.store.ensureEditable(dst.id, 0, x, y);
-                    ed.ctx.save();
-                    ed.ctx.globalAlpha = src.opacity;
-                    ed.ctx.globalCompositeOperation = compositeOp(src.blend_mode);
-                    ed.ctx.drawImage(tmp, 0, 0);
-                    ed.ctx.restore();
-                    this.store.markEdited(ed);
+                    const base = await load(dst.id, 0, x, y);
+                    ctx.clearRect(0, 0, TILE, TILE);
+                    if (base) ctx.drawImage(base, 0, 0);
+                    ctx.save();
+                    ctx.globalAlpha = src.opacity;
+                    ctx.globalCompositeOperation = compositeOp(src.blend_mode);
+                    ctx.drawImage(tmp, 0, 0);
+                    ctx.restore();
+                    const blob = await new Promise((resolve) => out.toBlob(resolve, 'image/png'));
+                    if (!blob) throw new Error('圖塊 PNG 編碼失敗');
+                    batch.push({ x, y, blob });
                 }
             }
             onProgress?.((i + 1) / tiles.length);
-            if (i % 16 === 15 || i === tiles.length - 1) await afterChunk?.();
+            if (batch.length && (batch.length === 16 || i === tiles.length - 1)) {
+                staged.push(...await stage(batch));
+                batch = [];
+            }
         }
-        this.forgetLayer(dst.id);
-        this.requestRender();
-        return tiles.length;
+        return staged;
     }
 
     hitComment(x, y) {

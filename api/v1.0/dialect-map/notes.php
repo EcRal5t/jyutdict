@@ -5,7 +5,7 @@
  *   { action: update, id, version, ...fields }      version guards against overwriting a newer edit
  *   { action: delete, id }
  *   { action: import, notes: [ {...create fields} ] }   up to 500 at once
- *   { action: label_styles, classes: {id: {...}} }      shared label class styles
+ *   { action: label_styles, changes: [[id, base, style], ...] }  shared label class styles
  * geometry = {points: [[x,y]...], areas: [[[x,y]...]...]} in z0 canvas pixels.
  * Changes are delivered by the state feed. No layer lock is needed.
  */
@@ -122,11 +122,40 @@ switch ($action) {
         outputJson(['ok' => true, 'seq' => $seq]);
 
     case 'label_styles':
-        $classes = dialectMapCleanLabelStyles($body['classes'] ?? null);
+        $changes = $body['changes'] ?? null;
+        if (!is_array($changes) || !$changes || count($changes) > 80) {
+            outputJson(['error' => 'Invalid label style changes'], 400);
+        }
         $seq = dialectMapBeginChange($dbh);
+        $current = dialectMapLabelStyles($dbh);
+        $classes = $current['classes'];
+        $seen = [];
+        foreach ($changes as $change) {
+            if (!is_array($change) || !array_is_list($change) || count($change) !== 3) {
+                outputJson(['error' => 'Invalid label style change'], 400);
+            }
+            [$id, $base, $style] = $change;
+            if (!is_string($id) || !preg_match('/^[a-z0-9_-]{1,24}$/', $id) || isset($seen[$id])) {
+                outputJson(['error' => 'Invalid label class'], 400);
+            }
+            $seen[$id] = true;
+            $style = $style === null ? null : dialectMapCleanLabelStyles([$id => $style])[$id];
+            $previous = json_encode($classes[$id] ?? null);
+            if ($previous !== json_encode($base) && $previous !== json_encode($style)) {
+                $dbh->rollBack();
+                outputJson(['error' => 'Label style changed on the server', 'code' => 'STALE_LABEL_STYLES', ...$current], 409);
+            }
+            if ($style === null) unset($classes[$id]);
+            else $classes[$id] = $style;
+        }
+        if (!$classes || count($classes) > 40) outputJson(['error' => 'Invalid label styles'], 400);
+        if (json_encode($classes) === json_encode($current['classes'])) {
+            $dbh->rollBack();
+            outputJson(['ok' => true, ...$current]);
+        }
         dialectMapSetMeta($dbh, 'label_styles', ['seq' => $seq, 'classes' => $classes]);
         $dbh->commit();
-        outputJson(['ok' => true, 'seq' => $seq]);
+        outputJson(['ok' => true, 'seq' => $seq, 'classes' => $classes]);
 }
 
 outputJson(['error' => 'Unknown action'], 400);

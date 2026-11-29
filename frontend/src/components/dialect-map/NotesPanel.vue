@@ -67,6 +67,51 @@ function csvCell(v) {
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
+function areasWkt(areas, formatPoint) {
+    const rings = areas.map((points) => {
+        let area = 0;
+        const bounds = [Infinity, Infinity, -Infinity, -Infinity];
+        for (const [i, [x, y]] of points.entries()) {
+            const [nx, ny] = points[(i + 1) % points.length];
+            area += x * ny - nx * y;
+            bounds[0] = Math.min(bounds[0], x);
+            bounds[1] = Math.min(bounds[1], y);
+            bounds[2] = Math.max(bounds[2], x);
+            bounds[3] = Math.max(bounds[3], y);
+        }
+        return { points, bounds, area: Math.abs(area), depth: 0, polygon: null };
+    }).sort((a, b) => b.area - a.area);
+    const contains = (ring, [x, y]) => {
+        let inside = false;
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+            const [ax, ay] = ring[i];
+            const [bx, by] = ring[j];
+            if ((ay > y) !== (by > y) && x < ax + (bx - ax) * (y - ay) / (by - ay)) inside = !inside;
+        }
+        return inside;
+    };
+    const polygons = [];
+    for (const [i, ring] of rings.entries()) {
+        const [x0, y0, x1, y1] = ring.bounds;
+        for (let j = i - 1; j >= 0; j--) {
+            const outer = rings[j];
+            const [a, b, c, d] = outer.bounds;
+            if (outer.area > ring.area && a <= x0 && b <= y0 && c >= x1 && d >= y1 &&
+                ring.points.every((point) => contains(outer.points, point))) {
+                ring.depth = outer.depth + 1;
+                ring.polygon = outer.polygon;
+                break;
+            }
+        }
+        if (ring.depth % 2 === 0) {
+            ring.polygon = [];
+            polygons.push(ring.polygon);
+        }
+        ring.polygon.push(`(${[...ring.points, ring.points[0]].map(formatPoint).join(', ')})`);
+    }
+    return polygons.length ? `MULTIPOLYGON(${polygons.map((polygon) => `(${polygon.join(', ')})`).join(', ')})` : '';
+}
+
 function exportCsv() {
     const p = props.projection;
     const fmt = ([x, y]) => {
@@ -79,7 +124,7 @@ function exportCsv() {
         rows.push([
             n.id, NOTE_KINDS[n.kind]?.name || n.kind, NOTE_STATUSES[n.status] || n.status, n.title, n.source, n.year, n.pages, n.body,
             g.points.map(fmt).join('; '),
-            g.areas.length ? `MULTIPOLYGON(${g.areas.map((r) => `((${[...r, r[0]].map(fmt).join(', ')}))`).join(', ')})` : '',
+            areasWkt(g.areas, fmt),
         ]);
     }
     const text = `﻿${rows.map((r) => r.map(csvCell).join(',')).join('\r\n')}`;

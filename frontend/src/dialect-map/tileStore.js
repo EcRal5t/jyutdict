@@ -71,8 +71,11 @@ export class TileStore {
             if (ed && ed.base !== (hash || '') && !ed.dirty && !ed.uploading) {
                 // Someone else changed a tile we hold a clean copy of: refresh it.
                 this.editable.delete(`${l}:${p}:${x}:${y}`);
-                this.markDerivedDirty(l, p, x, y);
+                this.pruneLocalParents(l, p, x, y);
             }
+        } else {
+            const local = this.derived.get(key);
+            if (local) local.dirty = true;
         }
         this.onTileChange(l, p, z, x, y);
         return true;
@@ -119,7 +122,7 @@ export class TileStore {
         while (!this.loads.signal.aborted && this.active < MAX_PARALLEL && this.queue.length) {
             const job = this.queue.shift();
             this.active++;
-            fetch(tileUrl(job.hash), { credentials: 'include', signal: this.loads.signal })
+            fetch(tileUrl(job.hash), { credentials: 'include', cache: 'no-cache', signal: this.loads.signal })
                 .then((r) => {
                     if (!r.ok) throw new Error(`tile ${r.status}`);
                     return r.blob();
@@ -212,9 +215,10 @@ export class TileStore {
         let img = null;
         if (hash) {
             img = await this.loadImage(hash);
-            if (!img) throw new Error('Tile failed to load');
             ed = this.editable.get(key);
             if (ed) return ed;
+            if (this.hash(l, p, 0, x, y) !== hash) return this.ensureEditable(l, p, x, y);
+            if (!img) throw new Error('Tile failed to load');
         }
         return this.createEditable(l, p, x, y, img, hash);
     }
@@ -244,6 +248,45 @@ export class TileStore {
         return ed;
     }
 
+    releaseClean(entries) {
+        for (const ed of entries) {
+            const { l, p, x, y } = ed;
+            const key = `${l}:${p}:${x}:${y}`;
+            if (!ed.dirty && !ed.uploading && this.editable.get(key) === ed && ed.base === this.hash(l, p, 0, x, y)) {
+                if (ed.base && !this.images.get(ed.base)?.img) {
+                    this.loadImage(ed.base).then((image) => { if (image) this.releaseClean([ed]); });
+                    continue;
+                }
+                this.editable.delete(key);
+                this.pruneLocalParents(l, p, x, y);
+                this.onTileChange(l, p, 0, x, y);
+            }
+        }
+    }
+
+    pruneLocalParents(l, p, x, y) {
+        for (let z = 1; z <= MAX_Z; z++) {
+            const px = x >> z;
+            const py = y >> z;
+            const key = TileStore.key(l, p, z, px, py);
+            const dv = this.derived.get(key);
+            if (!dv) continue;
+            let hasLocal = false;
+            for (let i = 0; i < 4; i++) {
+                const cx = px * 2 + (i % 2);
+                const cy = py * 2 + (i >> 1);
+                if (z === 1 ? this.editable.get(`${l}:${p}:${cx}:${cy}`)?.dirty
+                    : this.derived.has(TileStore.key(l, p, z - 1, cx, cy))) {
+                    hasLocal = true;
+                    break;
+                }
+            }
+            if (hasLocal) dv.dirty = true;
+            else this.derived.delete(key);
+            this.onTileChange(l, p, z, px, py);
+        }
+    }
+
     /** Call after drawing into an editable tile. */
     markEdited(ed) {
         ed.dirty = true;
@@ -259,7 +302,7 @@ export class TileStore {
             const key = TileStore.key(l, p, z, px, py);
             let dv = this.derived.get(key);
             if (!dv) {
-                dv = { canvas: makeCanvas(), dirty: true };
+                dv = { canvas: null, dirty: true };
                 this.derived.set(key, dv);
             }
             dv.dirty = true;
@@ -285,11 +328,11 @@ export class TileStore {
                     ? this.editable.get(`${l}:${p}:${cx}:${cy}`)
                     : this.derived.get(TileStore.key(l, p, z - 1, cx, cy));
                 if (!local) continue;
-                let src = local.canvas;
                 if (z - 1 > 0 && local.dirty && !this.rebuildDerived(l, p, z - 1, cx, cy, local)) return false;
-                children.push([i, j, src]);
+            children.push([i, j, local.canvas]);
             }
         }
+        dv.canvas ||= makeCanvas();
         const ctx = dv.canvas.getContext('2d');
         ctx.globalCompositeOperation = 'copy';
         if (base) {

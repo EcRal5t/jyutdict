@@ -111,6 +111,7 @@ outputJson([
     'comments' => $comments,
     'notes' => $notes,
     'label_styles' => $since === 0 || $labelStyles['seq'] > $since ? $labelStyles['classes'] : null,
+    'label_styles_seq' => $labelStyles['seq'],
     'composite' => $composite ? [
         'seq' => (int)$composite['seq'],
         'updated_at' => $composite['updated_at'],

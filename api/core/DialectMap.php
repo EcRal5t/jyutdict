@@ -42,7 +42,7 @@ function dialectMapStorageDir() {
         outputJson(['error' => 'Dialect map storage is not configured (DIALECT_MAP_STORAGE_DIR)'], 503);
     }
     $dir = rtrim(DIALECT_MAP_STORAGE_DIR, '/\\');
-    if (!is_dir($dir) && !@mkdir($dir, 0775, true)) {
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
         outputJson(['error' => 'Dialect map storage is unavailable'], 503);
     }
     return $dir;
@@ -56,10 +56,24 @@ function dialectMapBlobPath($hash) {
     return dialectMapStorageDir() . '/blobs/' . substr($hash, 0, 2) . '/' . $hash . '.png';
 }
 
-function dialectMapPutBlob($bytes) {
+/** Acquire before the change clock if work on blobs starts outside a change transaction. */
+function dialectMapBlobLock($mode) {
+    $path = dialectMapStorageDir() . '/.blob-lock';
+    $handle = @fopen($path, 'c+b') ?: fopen($path, 'rb');
+    if (!$handle || !flock($handle, $mode)) {
+        if ($handle) fclose($handle);
+        throw new RuntimeException('Cannot lock dialect map blob storage');
+    }
+    return $handle;
+}
+
+function dialectMapPutBlob($bytes, $staged = false) {
     $hash = sha1($bytes);
     $path = dialectMapBlobPath($hash);
     if (is_file($path)) {
+        if ($staged && !touch($path)) {
+            throw new RuntimeException('Cannot renew staged blob');
+        }
         return $hash;
     }
     $dir = dirname($path);
@@ -67,9 +81,14 @@ function dialectMapPutBlob($bytes) {
         throw new RuntimeException('Cannot create blob directory');
     }
     $tmp = $path . '.' . bin2hex(random_bytes(6)) . '.tmp';
-    if (file_put_contents($tmp, $bytes) !== strlen($bytes) || !rename($tmp, $path)) {
+    if (file_put_contents($tmp, $bytes) !== strlen($bytes)) {
         @unlink($tmp);
         throw new RuntimeException('Cannot write blob');
+    }
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        clearstatcache(true, $path);
+        if (!is_file($path)) throw new RuntimeException('Cannot publish blob');
     }
     return $hash;
 }
@@ -236,15 +255,26 @@ function dialectMapLayersSiblings(PDO $dbh, $parentId, $excludeId = 0) {
 }
 
 /** Insert $layerId at $index among the parent's children and renumber. */
-function dialectMapLayersPlace(PDO $dbh, $layerId, $parentId, $index, $seq) {
+function dialectMapLayersPlace(PDO $dbh, $layerId, $parentId, $index, $seq, $userId, $sessionKey) {
     $ids = dialectMapLayersSiblings($dbh, $parentId, $layerId);
     $index = $index === null ? count($ids) : max(0, min(count($ids), (int)$index));
     array_splice($ids, $index, 0, [(int)$layerId]);
+    dialectMapLayersOrder($dbh, $ids, $parentId, $layerId, $seq, $userId, $sessionKey);
+}
+
+function dialectMapLayersOrder(PDO $dbh, array $ids, $parentId, $primaryId, $seq, $userId, $sessionKey) {
     $update = $dbh->prepare(
         'UPDATE `dialect_map_layers` SET `parent_id` = ?, `position` = ?, `changed_seq` = ? WHERE `id` = ?'
     );
     foreach ($ids as $i => $id) {
-        $update->execute([$parentId, ($i + 1) * 10, $seq, $id]);
+        $before = dialectMapLayerProps(dialectMapLayerRow($dbh, $id));
+        $position = ($i + 1) * 10;
+        if ($before['parent_id'] === $parentId && $before['position'] === $position) continue;
+        $update->execute([$parentId, $position, $seq, $id]);
+        if ($id !== $primaryId) {
+            $after = array_replace($before, ['position' => $position, 'parent_id' => $parentId]);
+            dialectMapCreateRevision($dbh, $id, $userId, $sessionKey, 'meta', '同級圖層順序調整', $before, $after);
+        }
     }
 }
 
@@ -668,7 +698,7 @@ function dialectMapWriteTile(PDO $dbh, $layerId, $plane, $z, $x, $y, $hash, $seq
  * Apply full-resolution tile changes inside an open transaction.
  * $changes: list of [x, y, newHash|null]. Records history and rebuilds pyramids.
  */
-function dialectMapApplyTiles(PDO $dbh, array $layer, $plane, array $changes, $revisionId, $seq) {
+function dialectMapApplyTiles(PDO $dbh, array $layer, $plane, array $changes, $revisionId, $seq, ?array $pyramid = null) {
     $layerId = (int)$layer['id'];
     $touched = [];
     foreach ($changes as [$x, $y, $newHash]) {
@@ -705,7 +735,8 @@ function dialectMapApplyTiles(PDO $dbh, array $layer, $plane, array $changes, $r
         $touched[] = [$x, $y];
     }
     if ($touched) {
-        dialectMapRebuildPyramid($dbh, $layer, $plane, $touched, $seq);
+        if ($pyramid === null) dialectMapRebuildPyramid($dbh, $layer, $plane, $touched, $seq);
+        else dialectMapWritePyramid($dbh, $layerId, $plane, $pyramid, $seq);
         dialectMapRefreshRevisionStats($dbh, $revisionId);
     }
     return count($touched);
@@ -731,17 +762,37 @@ function dialectMapGdEncode($img) {
  * transparent for pixels and as the layer's mask default for masks.
  */
 function dialectMapRebuildPyramid(PDO $dbh, array $layer, $plane, array $touched, $seq) {
+    $pyramid = dialectMapPreparePyramid($dbh, $layer, $plane, $touched);
+    dialectMapWritePyramid($dbh, (int)$layer['id'], $plane, $pyramid, $seq);
+}
+
+function dialectMapPrepareTileChanges(PDO $dbh, array $layer, $plane, array $changes) {
+    $touched = array_filter($changes, fn($tile) =>
+        dialectMapCurrentTileHash($dbh, (int)$layer['id'], $plane, 0, $tile[0], $tile[1]) !== $tile[2]);
+    return dialectMapPreparePyramid($dbh, $layer, $plane, $touched, $changes);
+}
+
+/**
+ * Prepare parent pointers using the supplied z0 changes overlaid on a database snapshot.
+ * A caller preparing outside the change transaction must recheck the layer sequence.
+ */
+function dialectMapPreparePyramid(PDO $dbh, array $layer, $plane, array $touched, array $changes = []) {
+    if (!$touched) return [];
     if (!function_exists('imagecreatetruecolor')) {
         throw new RuntimeException('GD is required for the dialect map');
     }
     $layerId = (int)$layer['id'];
     $fillDefault = (int)$plane === 1 && (int)$layer['mask_default'] === 1;
     $level = [];
+    $overrides = [];
+    $result = [];
+    foreach ($changes as [$x, $y, $hash]) $overrides["{$x},{$y}"] = $hash;
     foreach ($touched as [$x, $y]) {
         $level["{$x},{$y}"] = [$x, $y];
     }
     for ($z = 1; $z <= DIALECT_MAP_MAX_Z; $z++) {
         $parents = [];
+        $next = [];
         foreach ($level as [$x, $y]) {
             $parents[($x >> 1) . ',' . ($y >> 1)] = [$x >> 1, $y >> 1];
         }
@@ -755,7 +806,11 @@ function dialectMapRebuildPyramid(PDO $dbh, array $layer, $plane, array $touched
             $children = 0;
             for ($j = 0; $j < 2; $j++) {
                 for ($i = 0; $i < 2; $i++) {
-                    $hash = dialectMapCurrentTileHash($dbh, $layerId, $plane, $z - 1, $px * 2 + $i, $py * 2 + $j);
+                    $cx = $px * 2 + $i;
+                    $cy = $py * 2 + $j;
+                    $key = "{$cx},{$cy}";
+                    $hash = array_key_exists($key, $overrides) ? $overrides[$key]
+                        : dialectMapCurrentTileHash($dbh, $layerId, $plane, $z - 1, $cx, $cy);
                     if ($hash === null) {
                         continue;
                     }
@@ -767,7 +822,8 @@ function dialectMapRebuildPyramid(PDO $dbh, array $layer, $plane, array $touched
             }
             if ($children === 0) {
                 imagedestroy($big);
-                dialectMapWriteTile($dbh, $layerId, $plane, $z, $px, $py, null, $seq);
+                $result[] = [$z, $px, $py, null];
+                $next["{$px},{$py}"] = null;
                 continue;
             }
             $small = imagecreatetruecolor(DIALECT_MAP_TILE, DIALECT_MAP_TILE);
@@ -778,10 +834,17 @@ function dialectMapRebuildPyramid(PDO $dbh, array $layer, $plane, array $touched
             imagedestroy($big);
             $hash = dialectMapPutBlob(dialectMapGdEncode($small));
             imagedestroy($small);
-            dialectMapWriteTile($dbh, $layerId, $plane, $z, $px, $py, $hash, $seq);
+            $result[] = [$z, $px, $py, $hash];
+            $next["{$px},{$py}"] = $hash;
         }
         $level = $parents;
+        $overrides = $next;
     }
+    return $result;
+}
+
+function dialectMapWritePyramid(PDO $dbh, $layerId, $plane, array $pyramid, $seq) {
+    foreach ($pyramid as [$z, $x, $y, $hash]) dialectMapWriteTile($dbh, $layerId, $plane, $z, $x, $y, $hash, $seq);
 }
 
 /** All z0 tile coordinates of a layer plane (used when clearing a mask etc.). */
@@ -795,6 +858,19 @@ function dialectMapLayerTiles(PDO $dbh, $layerId, $plane) {
 
 function dialectMapTouchLayer(PDO $dbh, $layerId, $seq) {
     $dbh->prepare('UPDATE `dialect_map_layers` SET `changed_seq` = ? WHERE `id` = ?')->execute([(int)$seq, (int)$layerId]);
+}
+
+function dialectMapDeleteLayer(PDO $dbh, array $layer, $userId, $sessionKey, $seq) {
+    $layerId = (int)$layer['id'];
+    $before = dialectMapLayerProps($layer);
+    $dbh->prepare('UPDATE `dialect_map_layers` SET `deleted_at` = NOW(), `deleted_by` = ?, `changed_seq` = ? WHERE `id` = ?')
+        ->execute([$userId, $seq, $layerId]);
+    $dbh->prepare('DELETE FROM `dialect_map_locks` WHERE `layer_id` = ?')->execute([$layerId]);
+    dialectMapNextSeq($dbh, 'locks');
+    dialectMapCloseOpenRevisions($dbh, $layerId);
+    dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'delete', null, $before, null);
+    $siblings = dialectMapLayersSiblings($dbh, $before['parent_id']);
+    dialectMapLayersOrder($dbh, $siblings, $before['parent_id'], $layerId, $seq, $userId, $sessionKey);
 }
 
 /** Require login + admin/owner, then release the session lock for concurrency. */

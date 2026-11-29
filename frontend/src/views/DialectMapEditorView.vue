@@ -9,7 +9,6 @@ import { createProjection } from '@/dialect-map/projection.js';
 import { BASEMAP_STYLES } from '@/dialect-map/basemap.js';
 import { buildLayerTree } from '@/dialect-map/compositor.js';
 import { DATA_BASE, LABEL_CLASSES, NOTE_KINDS, TILE } from '@/dialect-map/constants.js';
-import { setLabelStyles } from '@/dialect-map/labels.js';
 import { deltaE, haversineKm, ringsBBox } from '@/dialect-map/geometry.js';
 import LayerPanel from '@/components/dialect-map/LayerPanel.vue';
 import CommentPanel from '@/components/dialect-map/CommentPanel.vue';
@@ -148,19 +147,19 @@ const tree = computed(() => {
 let rawTree = [];
 watch(tree, (t) => {
     rawTree = t;
-    engine.value?.invalidateAll();
 }, { immediate: true });
 
 const activeLayer = computed(() => (activeId.value ? state.layers[activeId.value] : null));
 const leaving = ref(false);
-const mayEditLayer = (id) => !leaving.value && state.held.includes(id) && !state.releasing.includes(id);
+const mayEditLayer = (id) => !leaving.value && state.held.includes(id) &&
+    !state.releasing.includes(id) && !state.recoverLayers.includes(id);
 const activeHeld = computed(() => activeLayer.value && mayEditLayer(activeLayer.value.id));
 const targetPlane = computed(() => (activeLayer.value?.has_mask && (editMask.value || activeLayer.value.kind === 'group') ? 1 : 0));
 
 watch(activeId, () => {
     editMask.value = false;
 });
-watch(() => [state.layers, localHidden], () => engine.value?.invalidateAll(), { deep: true });
+watch(localHidden, () => engine.value?.invalidateAll(), { deep: true });
 
 // ---- notes (map references / to-dos) ------------------------------------------
 
@@ -412,7 +411,7 @@ onMounted(async () => {
             const e = new MapEngine(canvasRef.value, makeHost());
             engine.value = e;
             session.attach(e);
-        });
+        }, saveLabelsNow);
         applyDisplay();
         engine.value.fit();
         window.addEventListener('keydown', onKey);
@@ -432,9 +431,11 @@ onBeforeUnmount(() => {
 });
 
 onBeforeRouteLeave(async () => {
+    if (busy.value) return false;
     if (!session.hasPendingEdits()) return true;
     leaving.value = true;
     try {
+        while (state.labelStylesDirty) await saveStyles();
         await Promise.all(Object.keys(state.labelDirty).map((id) => saveLabelsNow(Number(id))));
         await session.flush();
         return true;
@@ -511,7 +512,7 @@ async function call(fn, ok) {
 }
 
 async function lockLayer(layer, force = false) {
-    if (force && !window.confirm(`強制接管「${layer.name}」？對方未保存的修改會丟失。`)) return;
+    if (force && !window.confirm(`強制接管「${layer.name}」？對方將失去編輯鎖。`)) return;
     await call(() => session.acquire(layer.id, force), force ? '已接管編輯' : '已開始編輯');
 }
 
@@ -583,20 +584,33 @@ async function mergeDown(src, dst) {
         return;
     }
     busy.value = true;
+    state.releasing.push(src.id, dst.id);
     try {
         await session.flush(src.id);
-        const n = await engine.value.mergeLayer(toRaw(src), toRaw(dst), {
-            onProgress: (f) => flash(`合併中 ${Math.round(f * 100)}%`, 60000),
-            afterChunk: () => session.flush(dst.id),
-        });
         await session.flush(dst.id);
-        await call(() => api.historyAction({ action: 'commit', layer_id: dst.id, session_key: state.sessionKey, message: `合併「${src.name}」`, important: false }));
-        if (!await deleteLayer(src, false)) return;
+        if (!await session.poll(true)) throw new Error('圖層同步失敗，請稍後再試');
+        const source = toRaw(state.layers[src.id]);
+        const target = toRaw(state.layers[dst.id]);
+        if (!source || !target) throw new Error('合併圖層已變更');
+        const tiles = await engine.value.mergeLayer(source, target, {
+            onProgress: (f) => flash(`合併中 ${Math.round(f * 100)}%`, 60000),
+            stage: (entries) => session.stageMerge(dst.id, entries),
+        });
+        const res = await api.layers({
+            action: 'merge', layer_id: target.id, source_id: source.id, session_key: state.sessionKey,
+            source_seq: source.changed_seq, target_seq: target.changed_seq, tiles,
+        });
+        await session.poll(true);
+        engine.value.forgetLayer(dst.id);
+        session.scheduleExport();
         activeId.value = dst.id;
-        flash(`已合併 ${n} 個圖塊`);
+        flash(`已合併 ${res.changed} 個圖塊`);
     } catch (err) {
+        await session.poll(true);
         flash(`合併失敗：${errMessage(err)}`);
     } finally {
+        state.releasing.splice(state.releasing.indexOf(dst.id), 1);
+        state.releasing.splice(state.releasing.indexOf(src.id), 1);
         busy.value = false;
     }
 }
@@ -648,6 +662,7 @@ let labelVersion = 0;
 function setLabels(layerId, list) {
     const layer = state.layers[layerId];
     if (!layer) return;
+    if (!state.labelDirty[layerId]) state.labelBase[layerId] = cloneLabels(layer.content);
     layer.content = list;
     state.labelDirty[layerId] = ++labelVersion;
     session.touch();
@@ -671,10 +686,23 @@ async function saveLabelChanges(layerId) {
         const version = state.labelDirty[layerId];
         const layer = state.layers[layerId];
         if (!layer || !state.held.includes(layerId)) throw new Error('標籤尚未保存，請先取得編輯鎖');
-        const res = await api.layers({
-            action: 'update', session_key: state.sessionKey, layer_id: layerId,
-            props: { content: cloneLabels(layer.content) },
-        });
+        let res;
+        try {
+            res = await api.layers({
+                action: 'update', session_key: state.sessionKey, layer_id: layerId,
+                base_content: cloneLabels(state.labelBase[layerId]), props: { content: cloneLabels(layer.content) },
+            });
+        } catch (err) {
+            if (err?.response?.data?.code === 'STALE_LABELS') {
+                state.saveError = '伺服器上的標籤已被他人修改，本地草稿仍保留。';
+                state.staleLayer = layerId;
+                await session.poll(true);
+            } else if (!err?.response && !state.recoverLayers.includes(layerId)) {
+                state.recoverLayers.push(layerId);
+            }
+            throw err;
+        }
+        state.labelBase[layerId] = cloneLabels(res.layer.content);
         if (state.labelDirty[layerId] === version) {
             const current = state.layers[layerId];
             if (current && current.changed_seq <= res.layer.changed_seq) {
@@ -682,6 +710,8 @@ async function saveLabelChanges(layerId) {
                 current.changed_seq = res.layer.changed_seq;
             }
             delete state.labelDirty[layerId];
+            delete state.labelBase[layerId];
+            delete state.labelRemote[layerId];
         }
         session.scheduleExport();
     }
@@ -842,23 +872,65 @@ function batchDelete(layerId, ids) {
     }
 }
 
-let stylesBackup = null;
+let stylesBase = null;
+let stylesEpoch = 0;
+let stylesInFlight = null;
+
+function styleChanges(base, next) {
+    const ids = new Set([...Object.keys(base), ...Object.keys(next)]);
+    return [...ids].map((id) => [id, base[id] ?? null, next[id] ?? null])
+        .filter(([, previous, style]) => JSON.stringify(previous) !== JSON.stringify(style));
+}
+
 function stylesChange(next) {
-    if (!state.labelStylesDirty) stylesBackup = state.labelStyles;
-    state.labelStyles = next;
-    state.labelStylesDirty = true;
-    setLabelStyles(next);
-    engine.value?.requestRender();
+    if (!state.labelStylesDirty) stylesBase = state.labelStylesRemote;
+    state.labelStylesDirty = !!stylesInFlight || styleChanges(stylesBase, next).length > 0;
+    session.showStyles(state.labelStylesDirty ? next : state.labelStylesRemote);
 }
+
 async function stylesSave() {
-    const res = await call(() => api.notes({ action: 'label_styles', classes: toRaw(state.labelStyles) }), '分類樣式已保存');
-    if (res) state.labelStylesDirty = false;
+    try {
+        await saveStyles();
+        if (!state.labelStylesDirty) flash('分類樣式已保存');
+    } catch (err) {
+        flash(err?.response?.data?.code === 'STALE_LABEL_STYLES'
+            ? '同一分類已被他人修改，本地草稿仍保留。'
+            : errMessage(err));
+    }
 }
+
+function saveStyles() {
+    if (stylesInFlight) return stylesInFlight;
+    if (!state.labelStylesDirty) return;
+    const submitted = toRaw(state.labelStyles);
+    const epoch = stylesEpoch;
+    const changes = styleChanges(stylesBase, submitted);
+    stylesInFlight = api.notes({ action: 'label_styles', changes }).then(({ classes, seq }) => {
+        const currentDraft = state.labelStyles;
+        session.receiveStyles(classes, seq);
+        if (epoch !== stylesEpoch) return;
+        const remaining = styleChanges(submitted, currentDraft);
+        const next = { ...classes };
+        for (const [id, , style] of remaining) {
+            if (style === null) delete next[id];
+            else next[id] = style;
+        }
+        stylesBase = classes;
+        state.labelStylesDirty = styleChanges(classes, next).length > 0;
+        session.showStyles(state.labelStylesDirty ? next : state.labelStylesRemote);
+        session.scheduleExport();
+    }).catch((err) => {
+        const data = err?.response?.data;
+        if (data?.code === 'STALE_LABEL_STYLES') session.receiveStyles(data.classes, data.seq);
+        throw err;
+    }).finally(() => { stylesInFlight = null; });
+    return stylesInFlight;
+}
+
 function stylesRevert() {
-    state.labelStyles = stylesBackup;
+    stylesEpoch++;
     state.labelStylesDirty = false;
-    setLabelStyles(stylesBackup);
-    engine.value?.requestRender();
+    session.showStyles(state.labelStylesRemote);
 }
 
 function placeToLabel(p) {

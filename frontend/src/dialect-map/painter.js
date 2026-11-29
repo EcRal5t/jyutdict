@@ -7,6 +7,9 @@ import { TILE } from './constants.js';
 import { makeCanvas } from './tileStore.js';
 import { drawRegion, regionBox } from './selection.js';
 
+const TILE_BYTES = TILE * TILE * 4;
+const FILL_WORKING_BYTES = 192 * 1024 * 1024;
+
 function copyCanvas(src) {
     const c = makeCanvas(src.width, src.height);
     c.getContext('2d').drawImage(src, 0, 0);
@@ -37,35 +40,80 @@ export class Edit {
         this.layerId = layerId;
         this.plane = plane;
         this.label = label;
-        this.tiles = new Map(); // "x:y" -> { ed, before, after }
+        this.tiles = new Map();
+        this.bytes = 0;
     }
 
     touch(ed) {
         const key = `${ed.x}:${ed.y}`;
         let t = this.tiles.get(key);
         if (!t) {
-            t = { ed, before: copyCanvas(ed.canvas), after: null };
+            t = { ed, before: copyCanvas(ed.canvas), wasDirty: ed.dirty };
             this.tiles.set(key, t);
         }
         return t;
     }
 
     finish() {
-        for (const t of this.tiles.values()) t.after = copyCanvas(t.ed.canvas);
+        for (const [key, { ed, before, wasDirty }] of this.tiles) {
+            const oldCtx = before.getContext('2d');
+            const old = oldCtx.getImageData(0, 0, TILE, TILE);
+            const next = ed.ctx.getImageData(0, 0, TILE, TILE);
+            const oldPixels = new Uint32Array(old.data.buffer);
+            const nextPixels = new Uint32Array(next.data.buffer);
+            let x0 = TILE, y0 = TILE, x1 = 0, y1 = 0;
+            for (let y = 0; y < TILE; y++) {
+                for (let x = 0; x < TILE; x++) {
+                    const i = y * TILE + x;
+                    if (oldPixels[i] === nextPixels[i]) continue;
+                    x0 = Math.min(x0, x);
+                    y0 = Math.min(y0, y);
+                    x1 = Math.max(x1, x + 1);
+                    y1 = Math.max(y1, y + 1);
+                }
+            }
+            if (x1 <= x0) {
+                ed.dirty = wasDirty;
+                this.store.releaseClean([ed]);
+                this.tiles.delete(key);
+                continue;
+            }
+            const w = x1 - x0;
+            const h = y1 - y0;
+            const full = w === TILE && h === TILE;
+            this.tiles.set(key, {
+                x: ed.x, y: ed.y, x0, y0,
+                before: full ? old : oldCtx.getImageData(x0, y0, w, h),
+                after: full ? next : ed.ctx.getImageData(x0, y0, w, h),
+            });
+            this.bytes += w * h * 8;
+        }
         return this.tiles.size > 0;
     }
 
-    restore(which) {
-        for (const t of this.tiles.values()) {
-            // The editable entry may have been replaced (refresh after upload); re-resolve.
-            const ed = this.store.editableNow(this.layerId, this.plane, t.ed.x, t.ed.y) || t.ed;
-            const ctx = ed.canvas.getContext('2d');
+    cancel() {
+        for (const { ed, before, wasDirty } of this.tiles.values()) {
+            const { ctx } = ed;
             ctx.globalCompositeOperation = 'copy';
-            ctx.drawImage(which === 'before' ? t.before : t.after, 0, 0);
+            ctx.drawImage(before, 0, 0);
             ctx.globalCompositeOperation = 'source-over';
-            t.ed = ed;
+            this.store.markEdited(ed);
+            ed.dirty = wasDirty;
+            this.store.releaseClean([ed]);
+        }
+    }
+
+    async restore(which, canRestore) {
+        const tiles = [...this.tiles.values()];
+        const entries = await Promise.all(tiles.map(({ x, y }) =>
+            this.store.ensureEditable(this.layerId, this.plane, x, y)));
+        if (!canRestore()) return false;
+        for (const [i, ed] of entries.entries()) {
+            const tile = tiles[i];
+            ed.ctx.putImageData(tile[which], tile.x0, tile.y0);
             this.store.markEdited(ed);
         }
+        return true;
     }
 }
 
@@ -182,7 +230,7 @@ export class Painter {
                         buf.pending = true;
                         const stroke = s;
                         this.store.ensureEditable(s.layerId, s.plane, buf.tx, buf.ty).then(() => {
-                            if (this.stroke === stroke || stroke.finished) {
+                            if (this.stroke === stroke) {
                                 buf.pending = false;
                                 buf.dirty = true;
                                 this.recomposeOne(stroke, buf);
@@ -218,18 +266,27 @@ export class Painter {
         this.store.markEdited(buf.ed);
     }
 
-    endStroke() {
+    async endStroke(cancel = false) {
         const s = this.stroke;
         if (!s) return null;
-        s.finished = true;
         this.stroke = null;
-        const finalize = () => (s.edit.finish() ? s.edit : null);
-        const pending = [...s.buffers.values()].filter((b) => !b.ed);
-        if (!pending.length) return Promise.resolve(finalize());
-        return Promise.all(pending.map((b) => this.store.ensureEditable(s.layerId, s.plane, b.tx, b.ty).then(() => {
-            b.dirty = true;
-            this.recomposeOne(s, b);
-        }).catch(() => {}))).then(finalize);
+        try {
+            if (!cancel) {
+                const pending = [...s.buffers.values()].filter((b) => !b.ed);
+                await Promise.all(pending.map(async (b) => {
+                    b.ed = await this.store.ensureEditable(s.layerId, s.plane, b.tx, b.ty);
+                }));
+                for (const b of pending) this.recomposeOne(s, b);
+                return s.edit.finish() ? s.edit : null;
+            }
+        } catch {
+            cancel = true;
+            throw new Error('圖塊載入失敗，已撤銷整筆，請重試');
+        } finally {
+            if (cancel) {
+                s.edit.cancel();
+            }
+        }
     }
 
     // ---- region read/write (smudge, blur) ----------------------------
@@ -367,9 +424,13 @@ export class Painter {
         }
     }
 
-    endFilter() {
+    endFilter(cancel = false) {
         const s = this.smudge;
         this.smudge = null;
+        if (cancel) {
+            s?.edit.cancel();
+            return null;
+        }
         return s && s.edit.finish() ? s.edit : null;
     }
 
@@ -383,7 +444,8 @@ export class Painter {
         const box = region ? regionBox(region) : bbox;
         if (!box) return null;
         const tiles = tilesIn(box[0], box[1], box[2], box[3], this.cols, this.rows);
-        if (tiles.length > 400) throw new Error('填充範圍過大，請先縮小選區');
+        // Editable canvas plus worst-case before/after pixels for every touched tile.
+        if (tiles.length * TILE_BYTES * 3 > FILL_WORKING_BYTES) throw new Error('填充範圍過大，請先縮小選區');
         const edit = new Edit(this.store, layerId, plane, label);
         await Promise.all(tiles.map(([tx, ty]) => this.store.ensureEditable(layerId, plane, tx, ty)));
         const tmp = makeCanvas();

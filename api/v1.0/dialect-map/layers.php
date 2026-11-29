@@ -7,8 +7,9 @@
  *   { action: move, layer_id, session_key, parent_id, index }   (index 0 = bottom)
  *   { action: delete, layer_id, session_key }
  *   { action: duplicate, layer_id, session_key }   copies props, labels and tile pointers (no lock needed)
+ *   { action: merge, layer_id, source_id, target_seq, source_seq, session_key, tiles }
  *
- * Every change except create needs the caller's lock on that layer.
+ * Updates, moves, deletions and merges require the affected layers' edit locks.
  */
 
 header('Content-Type: application/json; charset=utf-8');
@@ -45,7 +46,7 @@ try {
              VALUES (?, ?, ?, ?, ?, ?)'
         )->execute([$kind, $name, $kind === 'group' ? 'pass-through' : 'normal', $kind === 'labels' ? '[]' : null, $userId, $seq]);
         $layerId = (int)$dbh->lastInsertId();
-        dialectMapLayersPlace($dbh, $layerId, $parentId, $body['index'] ?? null, $seq);
+        dialectMapLayersPlace($dbh, $layerId, $parentId, $body['index'] ?? null, $seq, $userId, $sessionKey);
         dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'create', null, null,
             dialectMapLayerCheckpoint(dialectMapLayerRow($dbh, $layerId)));
         $dbh->prepare(
@@ -79,7 +80,8 @@ try {
         // Directly above the source.
         $siblings = dialectMapLayersSiblings($dbh, $src['parent_id'] === null ? null : (int)$src['parent_id'], $layerId);
         $index = array_search((int)$src['id'], $siblings, true);
-        dialectMapLayersPlace($dbh, $layerId, $src['parent_id'] === null ? null : (int)$src['parent_id'], $index === false ? null : $index + 1, $seq);
+        dialectMapLayersPlace($dbh, $layerId, $src['parent_id'] === null ? null : (int)$src['parent_id'],
+            $index === false ? null : $index + 1, $seq, $userId, $sessionKey);
         dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'create', '複製自「' . $src['name'] . '」', null,
             dialectMapLayerCheckpoint(dialectMapLayerRow($dbh, $layerId)) + ['copied_from' => (int)$src['id']]);
         $dbh->prepare(
@@ -92,6 +94,62 @@ try {
     }
 
     $layerId = (int)($body['layer_id'] ?? 0);
+    if ($action === 'merge') {
+        $blobLock = dialectMapBlobLock(LOCK_SH);
+        $sourceId = (int)($body['source_id'] ?? 0);
+        $tiles = $body['tiles'] ?? null;
+        if ($sourceId === $layerId || !is_array($tiles) || count($tiles) > dialectMapTilesX() * dialectMapTilesY()) {
+            outputJson(['error' => 'Invalid merge'], 400);
+        }
+        dialectMapRequireLock($dbh, $layerId, $userId, $sessionKey, false);
+        dialectMapRequireLock($dbh, $sourceId, $userId, $sessionKey, false);
+        dialectMapBeginSnapshot($dbh);
+        $layer = dialectMapLayerRow($dbh, $layerId);
+        $source = dialectMapLayerRow($dbh, $sourceId);
+        if (!in_array($source['kind'], ['paint', 'doubt'], true) || !in_array($layer['kind'], ['paint', 'doubt'], true)) {
+            outputJson(['error' => 'Only raster layers can be merged'], 400);
+        }
+        if ((int)$source['changed_seq'] !== ($body['source_seq'] ?? null) ||
+            (int)$layer['changed_seq'] !== ($body['target_seq'] ?? null)) {
+            outputJson(['error' => 'Layers changed during merge', 'code' => 'STALE_MERGE'], 409);
+        }
+        $changes = [];
+        foreach ($tiles as $tile) {
+            if (!is_array($tile) || !array_is_list($tile) || count($tile) !== 3) {
+                outputJson(['error' => 'Invalid merge tile'], 400);
+            }
+            [$x, $y, $hash] = $tile;
+            if (!is_int($x) || !is_int($y) || $x < 0 || $x >= dialectMapTilesX() ||
+                $y < 0 || $y >= dialectMapTilesY() || isset($changes["{$x},{$y}"]) ||
+                ($hash !== null && (!dialectMapIsHash($hash) || !dialectMapValidTilePng(dialectMapReadBlob($hash))))) {
+                outputJson(['error' => 'Invalid merge tile'], 400);
+            }
+            $changes["{$x},{$y}"] = [$x, $y, $hash];
+        }
+        $pyramid = dialectMapPrepareTileChanges($dbh, $layer, 0, $changes);
+        $dbh->commit();
+
+        $seq = dialectMapBeginChange($dbh);
+        $targetNow = dialectMapLayerRow($dbh, $layerId, true);
+        $sourceNow = dialectMapLayerRow($dbh, $sourceId, true);
+        dialectMapRequireLock($dbh, $layerId, $userId, $sessionKey);
+        dialectMapRequireLock($dbh, $sourceId, $userId, $sessionKey);
+        if ($sourceNow['changed_seq'] !== $source['changed_seq'] || $targetNow['changed_seq'] !== $layer['changed_seq']) {
+            outputJson(['error' => 'Layers changed during merge', 'code' => 'STALE_MERGE'], 409);
+        }
+        $changed = 0;
+        if ($changes) {
+            dialectMapCloseOpenRevisions($dbh, $layerId);
+            $revision = dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'paint',
+                mb_substr('合併「' . $source['name'] . '」', 0, 500));
+            $changed = dialectMapApplyTiles($dbh, $layer, 0, array_values($changes), $revision, $seq, $pyramid);
+            dialectMapTouchLayer($dbh, $layerId, $seq);
+        }
+        dialectMapDeleteLayer($dbh, $source, $userId, $sessionKey, $seq);
+        $dbh->commit();
+        outputJson(['ok' => true, 'seq' => $seq, 'changed' => $changed]);
+    }
+
     $seq = dialectMapBeginChange($dbh);
     $layer = dialectMapLayerRow($dbh, $layerId, true);
     dialectMapRequireLock($dbh, $layerId, $userId, $sessionKey);
@@ -158,8 +216,19 @@ try {
             }
             $labelsBefore = json_decode($layer['content_json'] ?: '[]', true) ?: [];
             $labelsAfter = dialectMapCleanLabels($props['content']);
-            $set[] = '`content_json` = ?';
-            $args[] = json_encode($labelsAfter, JSON_UNESCAPED_UNICODE);
+            $encodedBefore = json_encode($labelsBefore, JSON_UNESCAPED_UNICODE);
+            $encodedAfter = json_encode($labelsAfter, JSON_UNESCAPED_UNICODE);
+            $contentChanged = $encodedBefore !== $encodedAfter;
+            if ($contentChanged && array_key_exists('base_content', $body) &&
+                $encodedBefore !== json_encode(dialectMapCleanLabels($body['base_content']), JSON_UNESCAPED_UNICODE)) {
+                outputJson(['error' => 'Labels changed on the server', 'code' => 'STALE_LABELS'], 409);
+            }
+            if ($contentChanged) {
+                $set[] = '`content_json` = ?';
+                $args[] = $encodedAfter;
+            } else {
+                $labelsAfter = null;
+            }
         }
         if (!$set) {
             $dbh->rollBack();
@@ -188,15 +257,11 @@ try {
 
     if ($action === 'move') {
         $parentId = dialectMapLayerParent($dbh, $body['parent_id'] ?? null, $layerId);
-        if ($layer['parent_id'] !== null && (int)$layer['parent_id'] !== (int)$parentId) {
-            // Close the gap in the old parent.
-            $old = dialectMapLayersSiblings($dbh, (int)$layer['parent_id'], $layerId);
-            foreach ($old as $i => $id) {
-                $dbh->prepare('UPDATE `dialect_map_layers` SET `position` = ?, `changed_seq` = ? WHERE `id` = ?')
-                    ->execute([($i + 1) * 10, $seq, $id]);
-            }
+        if ($before['parent_id'] !== $parentId) {
+            $old = dialectMapLayersSiblings($dbh, $before['parent_id'], $layerId);
+            dialectMapLayersOrder($dbh, $old, $before['parent_id'], $layerId, $seq, $userId, $sessionKey);
         }
-        dialectMapLayersPlace($dbh, $layerId, $parentId, $body['index'] ?? null, $seq);
+        dialectMapLayersPlace($dbh, $layerId, $parentId, $body['index'] ?? null, $seq, $userId, $sessionKey);
         $after = dialectMapLayerProps(dialectMapLayerRow($dbh, $layerId));
         dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'meta', '移動圖層', $before, $after);
         $dbh->commit();
@@ -207,12 +272,7 @@ try {
         if ($layer['kind'] === 'group' && dialectMapLayersSiblings($dbh, $layerId)) {
             outputJson(['error' => 'Group is not empty'], 400);
         }
-        $dbh->prepare('UPDATE `dialect_map_layers` SET `deleted_at` = NOW(), `deleted_by` = ?, `changed_seq` = ? WHERE `id` = ?')
-            ->execute([$userId, $seq, $layerId]);
-        $dbh->prepare('DELETE FROM `dialect_map_locks` WHERE `layer_id` = ?')->execute([$layerId]);
-        dialectMapNextSeq($dbh, 'locks');
-        dialectMapCloseOpenRevisions($dbh, $layerId);
-        dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'delete', null, $before, null);
+        dialectMapDeleteLayer($dbh, $layer, $userId, $sessionKey, $seq);
         $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
     }

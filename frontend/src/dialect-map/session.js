@@ -15,6 +15,7 @@ const HEARTBEAT_MS = 15000;
 const SAVE_MS = 2500;
 const BATCH = 16; // must stay below PHP max_file_uploads (default 20)
 const EXPORT_DELAY_MS = 45000;
+const COMPOSITE_PROPS = ['parent_id', 'position', 'kind', 'visible', 'opacity', 'blend_mode', 'has_mask', 'mask_default'];
 
 export const ATTRIBUTION = '底圖：© OpenStreetMap contributors (ODbL)；HydroRIVERS';
 
@@ -48,6 +49,7 @@ export class Session {
         this.lockSeq = -1;
         this.lockObserved = '';
         this.lastActivity = 0;
+        this.recovering = false;
         this.exportTimer = null;
         this.stopped = false;
         this.onUnload = () => {
@@ -60,7 +62,8 @@ export class Session {
     }
 
     /** onCanvas(canvasInfo) runs before the bootstrap is applied (create the engine there). */
-    async start(onCanvas) {
+    async start(onCanvas, saveLabels) {
+        this.saveLabels = saveLabels;
         const data = await api.state(0);
         this.state.canvas = data.canvas;
         this.state.me = data.me;
@@ -69,6 +72,7 @@ export class Session {
         if (this.stopped) return;
         this.apply(data);
         this.state.ready = true;
+        this.resumeExport();
         this.schedulePoll();
         this.timers.push(setInterval(() => this.heartbeat(), HEARTBEAT_MS));
         this.timers.push(setInterval(() => this.save(), SAVE_MS));
@@ -87,7 +91,7 @@ export class Session {
     schedulePoll() {
         if (this.stopped) return;
         this.pollTimer = setTimeout(async () => {
-            await this.poll();
+            if (await this.poll()) this.recoverDrafts();
             this.schedulePoll();
         }, document.hidden ? POLL_HIDDEN_MS : POLL_MS);
     }
@@ -109,6 +113,7 @@ export class Session {
             if (this.stopped) return false;
             this.apply(data);
             this.state.offline = false;
+            this.resumeExport();
             return true;
         } catch (err) {
             this.state.offline = true;
@@ -122,6 +127,8 @@ export class Session {
         const s = this.state;
         const store = this.engine?.store;
         let treeChanged = false;
+        let compositionChanged = false;
+        let labelsChanged = false;
         for (const layer of data.layers || []) {
             const prev = s.layers[layer.id];
             if (prev && prev.changed_seq > layer.changed_seq) continue;
@@ -139,7 +146,13 @@ export class Session {
             }
             if (prev && prev.has_mask && !layer.has_mask) store?.dropLocal(layer.id, 1);
             // Keep local label edits that are not yet saved.
-            if (prev && prev.kind === 'labels' && s.labelDirty[layer.id]) layer.content = prev.content;
+            if (prev && prev.kind === 'labels' && s.labelDirty[layer.id]) {
+                s.labelRemote[layer.id] = layer.content;
+                layer.content = prev.content;
+            }
+            if (!prev || COMPOSITE_PROPS.some((key) => prev[key] !== layer[key]) ||
+                JSON.stringify(prev.style) !== JSON.stringify(layer.style)) compositionChanged = true;
+            if (layer.kind === 'labels' && JSON.stringify(prev?.content) !== JSON.stringify(layer.content)) labelsChanged = true;
             s.layers[layer.id] = layer;
         }
         if (treeChanged) s.treeVersion++;
@@ -152,18 +165,28 @@ export class Session {
             if (n.deleted) delete s.notes[n.id];
             else s.notes[n.id] = n;
         }
-        if (data.label_styles && !s.labelStylesDirty) {
-            s.labelStyles = data.label_styles;
-            setLabelStyles(data.label_styles);
-            this.engine?.requestRender();
-        }
+        if (data.label_styles) this.receiveStyles(data.label_styles, data.label_styles_seq);
         if (data.locks) this.applyLocks(data);
         if (data.composite !== undefined) s.composite = data.composite;
         if (data.content_seq !== undefined) s.contentSeq = data.content_seq;
         if (data.seq !== undefined) s.seq = data.seq;
         s.lastSync = Date.now();
-        if ((data.layers || []).length) this.engine?.invalidateAll();
-        else if ((data.comments || []).length || (data.notes || []).length) this.engine?.requestRender();
+        if (treeChanged || compositionChanged) this.engine?.invalidateAll();
+        else if (labelsChanged || (data.comments || []).length || (data.notes || []).length) this.engine?.requestRender();
+    }
+
+    receiveStyles(classes, seq) {
+        const s = this.state;
+        if (seq < s.labelStylesSeq) return;
+        s.labelStylesSeq = seq;
+        s.labelStylesRemote = classes;
+        if (!s.labelStylesDirty) this.showStyles(classes);
+    }
+
+    showStyles(classes) {
+        this.state.labelStyles = classes;
+        setLabelStyles(classes);
+        this.engine?.requestRender();
     }
 
     applyLocks({ locks, lock_seq: seq, lock_observed: observed }) {
@@ -184,12 +207,39 @@ export class Session {
         const s = this.state;
         const dirty = this.engine?.store.dirtyEntries(layerId).length || s.labelDirty[layerId];
         s.notice = dirty
-            ? `「${s.layers[layerId]?.name || layerId}」的編輯鎖已失去，未保存的修改已丟棄。`
+            ? `「${s.layers[layerId]?.name || layerId}」的編輯鎖已失去，未保存的修改已保留。`
             : `已退出「${s.layers[layerId]?.name || layerId}」的編輯。`;
+        if (dirty) {
+            if (!s.recoverLayers.includes(layerId)) s.recoverLayers.push(layerId);
+            return;
+        }
         this.engine?.store.dropLocal(layerId);
         this.engine?.forgetLayer(layerId);
         delete s.labelDirty[layerId];
         this.engine?.invalidateAll();
+    }
+
+    async recoverDrafts() {
+        const s = this.state;
+        if (this.recovering || this.stopped || s.offline) return;
+        this.recovering = true;
+        try {
+            for (const id of [...s.recoverLayers]) {
+                if (!s.layers[id] || s.staleLayer === id || s.releasing.includes(id)) continue;
+                if (!s.held.includes(id) && s.locks.some((lock) => lock.layer_id === id)) continue;
+                try {
+                    if (!s.held.includes(id)) await this.acquire(id);
+                    await this.saveLabels?.(id);
+                    await this.flush(id);
+                    s.recoverLayers = s.recoverLayers.filter((layerId) => layerId !== id);
+                    s.notice = `「${s.layers[id]?.name || id}」的草稿已恢復並保存。`;
+                } catch {
+                    // Later polls retry network failures. Conflicts stay available for inspection.
+                }
+            }
+        } finally {
+            this.recovering = false;
+        }
     }
 
     // ---- locks ----------------------------------------------------------
@@ -243,7 +293,7 @@ export class Session {
     }
 
     hasPendingEdits() {
-        return !!(this.pendingCount() || Object.keys(this.state.labelDirty).length ||
+        return !!(this.pendingCount() || Object.keys(this.state.labelDirty).length || this.state.labelStylesDirty ||
             this.savePromise || this.engine?.busy || this.engine?.gesture || this.engine?.pendingEdits?.size);
     }
 
@@ -254,6 +304,9 @@ export class Session {
         await Promise.all(engine.pendingEdits || []);
         if (this.savePromise) await this.savePromise;
         while (engine.store.dirtyEntries(layerId).length) {
+            if (engine.store.dirtyEntries(layerId).some((e) => this.state.staleLayer === e.l)) {
+                throw new Error(this.state.saveError || '本地修改與伺服器版本衝突');
+            }
             if (engine.store.dirtyEntries(layerId).some((e) => !this.state.held.includes(e.l))) {
                 throw new Error('仍有未保存的圖塊，請先取得編輯鎖');
             }
@@ -263,9 +316,10 @@ export class Session {
 
     save(onlyLayer = null, force = false) {
         if (this.savePromise) return this.savePromise;
-        if (!this.engine || (!force && this.engine.gesture)) return false;
+        if (!this.engine || this.engine.pendingEdits?.size || (!force && this.engine.gesture)) return false;
         const s = this.state;
-        const entries = this.engine.store.dirtyEntries(onlyLayer).filter((e) => s.held.includes(e.l));
+        const entries = this.engine.store.dirtyEntries(onlyLayer)
+            .filter((e) => s.held.includes(e.l) && s.staleLayer !== e.l);
         s.pending = this.engine.store.dirtyEntries().length;
         if (!entries.length) return true;
         this.savePromise = this.saveEntries(entries);
@@ -289,14 +343,14 @@ export class Session {
                     await this.upload(group.slice(i, i + BATCH));
                 }
             }
-            s.saveError = null;
+            if (!s.staleLayer) s.saveError = null;
             s.lastSaved = Date.now();
             this.scheduleExport();
             return true;
         } catch (err) {
             const code = errCode(err);
             if (code === 'STALE_TILES') {
-                s.saveError = '伺服器上的圖塊已被他人修改，請放棄本地修改後重試。';
+                s.saveError = '伺服器上的圖塊已被他人修改，本地草稿仍保留。';
                 s.staleLayer = layerId;
             } else if (code === 'LOCK_REQUIRED') {
                 s.saveError = '編輯鎖已失效，修改未能保存。';
@@ -356,7 +410,23 @@ export class Session {
             // Only a complete poll can acknowledge changes from other editors.
         } finally {
             for (const e of entries) e.uploading = false;
+            this.engine.store.releaseClean(entries);
         }
+    }
+
+    async stageMerge(layerId, entries) {
+        const form = new FormData();
+        const base = {};
+        for (const { x, y, blob } of entries) {
+            const key = `${x}_${y}`;
+            base[key] = this.engine.store.hash(layerId, 0, 0, x, y);
+            form.append(`t_${key}`, blob, `${key}.png`);
+        }
+        form.append('action', 'stage_merge');
+        form.append('layer_id', String(layerId));
+        form.append('session_key', this.sessionKey);
+        form.append('base', JSON.stringify(base));
+        return (await api.uploadTiles(form)).tiles;
     }
 
     isEmpty(e, layer) {
@@ -370,6 +440,14 @@ export class Session {
     discardLocal(layerId) {
         this.engine.store.dropLocal(layerId);
         this.engine.forgetLayer(layerId);
+        const s = this.state;
+        if (s.labelDirty[layerId] && s.layers[layerId]) {
+            s.layers[layerId].content = s.labelRemote[layerId] ?? s.labelBase[layerId];
+        }
+        delete s.labelDirty[layerId];
+        delete s.labelBase[layerId];
+        delete s.labelRemote[layerId];
+        s.recoverLayers = s.recoverLayers.filter((id) => id !== layerId);
         this.state.saveError = null;
         this.state.staleLayer = null;
         this.engine.invalidateAll();
@@ -378,8 +456,16 @@ export class Session {
     // ---- composite export ---------------------------------------------------
 
     scheduleExport() {
+        if (this.stopped) return;
         clearTimeout(this.exportTimer);
-        this.exportTimer = setTimeout(() => this.maybeExport(), EXPORT_DELAY_MS);
+        this.exportTimer = setTimeout(() => {
+            this.exportTimer = null;
+            this.maybeExport();
+        }, EXPORT_DELAY_MS);
+    }
+
+    resumeExport() {
+        if (this.state.contentSeq > 0 && this.needsExport() && !this.exportTimer && !this.state.exporting) this.scheduleExport();
     }
 
     needsExport() {
@@ -389,7 +475,7 @@ export class Session {
 
     async maybeExport() {
         if (!this.needsExport() || this.state.exporting) return;
-        if (this.hasPendingEdits()) {
+        if (this.state.offline || this.hasPendingEdits()) {
             this.scheduleExport();
             return;
         }
@@ -397,7 +483,7 @@ export class Session {
             await this.exportComposite();
         } catch (err) {
             this.state.exportError = errMessage(err);
-            if (errCode(err) === 'STALE_COMPOSITE') this.scheduleExport();
+            this.scheduleExport();
         }
     }
 
@@ -517,9 +603,14 @@ export function createState() {
         locks: [],
         held: [],
         releasing: [],
+        recoverLayers: [],
+        labelBase: {},
+        labelRemote: {},
         comments: {},
         notes: {},
         labelStyles: null,
+        labelStylesRemote: null,
+        labelStylesSeq: -1,
         labelStylesDirty: false,
         composite: null,
         labelDirty: {},
