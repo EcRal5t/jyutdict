@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted, watch, computed, defineAsyncComponent } from 'vue';
+import { ref, nextTick, onBeforeUnmount, watch, computed, defineAsyncComponent } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import DetailApi from '@/api/detail.js';
 import commentsApi from '@/api/comments.js';
@@ -37,18 +37,19 @@ const commentCounts = ref({});
 const commentCountsLoading = ref(false);
 
 const loadCommentCounts = async () => {
-    if (!resultData.value || resultData.value.length === 0) return;
-    const charas = resultData.value.map(e => e.chara).filter(Boolean);
+    const results = resultData.value;
+    if (!results?.length) return;
+    const charas = results.map(e => e.chara).filter(Boolean);
     if (charas.length === 0) return;
 
     commentCountsLoading.value = true;
     try {
         const res = await commentsApi.getCounts('char', charas);
-        commentCounts.value = res.data.counts || {};
+        if (results === resultData.value) commentCounts.value = res.data.counts || {};
     } catch (e) {
         console.error('Failed to load comment counts', e);
     } finally {
-        commentCountsLoading.value = false;
+        if (results === resultData.value) commentCountsLoading.value = false;
     }
 };
 
@@ -87,10 +88,12 @@ const performSearch = async () => {
 const headerData = ref({});
 const headerList = ref([]);
 const isHeaderLoaded = ref(false);
+let headersRequest;
+let queryVersion = 0;
 
-const loadHeaders = async () => {
-    try {
-        const res = await DetailApi.getLocationList();
+const loadHeaders = () => {
+    if (isHeaderLoaded.value) return;
+    headersRequest ||= DetailApi.getLocationList().then((res) => {
         if (res.data && Array.isArray(res.data)) {
             const map = {};
             res.data.forEach(item => {
@@ -100,25 +103,16 @@ const loadHeaders = async () => {
             headerData.value = map;
             isHeaderLoaded.value = true;
         }
-    } catch (e) {
+    }).catch((e) => {
         console.error("Failed to load headers", e);
-    }
+    }).finally(() => { headersRequest = null; });
+    return headersRequest;
 };
 
-const loadData = async (queryChara, areaIds = []) => {
-    if (!queryChara) return;
-
-    // Ensure headers are loaded
-    if (!isHeaderLoaded.value) {
-        await loadHeaders();
-    }
-
-    isLoading.value = true;
-    error.value = null;
-    resultData.value = null;
-
+const loadData = async (queryChara, areaIds, version) => {
     try {
         const res = await DetailApi.getCharacterDetail(queryChara, areaIds);
+        if (version !== queryVersion) return;
         if (res.data && Array.isArray(res.data)) {
             // Process data to enrich Location IDs with Names
             const enrichedData = res.data.map(charEntry => {
@@ -170,12 +164,15 @@ const loadData = async (queryChara, areaIds = []) => {
             }
         }
     } catch (e) {
+        if (version !== queryVersion) return;
         console.error(e);
         error.value = "Failed to load details.";
     } finally {
-        isLoading.value = false;
-        const hasData = resultData.value?.some(entry => entry.location?.length || entry.ancient?.length);
-        if (!error.value && resultData.value && !hasData) updateCurrentSeo({ noindex: true }, '/detail');
+        if (version === queryVersion) {
+            isLoading.value = false;
+            const hasData = resultData.value?.some(entry => entry.location?.length || entry.ancient?.length);
+            if (!error.value && resultData.value && !hasData) updateCurrentSeo({ noindex: true }, '/detail');
+        }
     }
 };
 
@@ -185,7 +182,7 @@ const syncAreaFromRoute = () => {
     const raw = routeAreas || legacyArea || '';
     const ids = [...new Set(String(raw).split(',')
         .map(value => Number(value))
-        .filter(id => Number.isInteger(id) && headerData.value[id]))];
+        .filter(id => Number.isInteger(id) && id > 0 && (!isHeaderLoaded.value || headerData.value[id])))];
     selectedAreaIds.value = ids;
     draftAreaIds.value = [...ids];
 };
@@ -225,22 +222,14 @@ const leaveAreaMode = () => {
 
 const getAreaColors = (color) => parseAreaColors(color);
 
-onMounted(async () => {
-    await loadHeaders();
-    syncAreaFromRoute();
-    if (route.query.chara) {
-        inputChara.value = route.query.chara;
-        loadData(route.query.chara, selectedAreaIds.value);
-    }
-});
-
 const activeIndex = ref(0);
 
 // Use IntersectionObserver to highlight active character
 let observer = null;
 
-const setupObserver = () => {
-    if (observer) observer.disconnect();
+const setupObserver = async (results) => {
+    await nextTick();
+    if (results !== resultData.value) return;
 
     const options = {
         root: null,
@@ -262,12 +251,10 @@ const setupObserver = () => {
         });
     }, options);
 
-    setTimeout(() => {
-        resultData.value?.forEach((_, idx) => {
-            const el = document.getElementById(`char-${idx}`);
-            if (el) observer.observe(el);
-        });
-    }, 500);
+    results.forEach((_, idx) => {
+        const el = document.getElementById(`char-${idx}`);
+        if (el) observer.observe(el);
+    });
 };
 
 const scrollToChar = (idx) => {
@@ -286,26 +273,37 @@ const scrollToChar = (idx) => {
     }
 };
 
-watch(resultData, () => {
+watch(resultData, (results) => {
+    observer?.disconnect();
+    observer = null;
+    activeIndex.value = 0;
     mapOpen.value = false;
     mapEntry.value = null;
     hoveredLocationByChar.value = {};
-    if (resultData.value && resultData.value.length > 0) {
-        setupObserver();
-        if (isAreaMode.value) {
-            commentCounts.value = {};
-        } else {
-            loadCommentCounts();
-        }
+    commentCounts.value = {};
+    commentCountsLoading.value = false;
+    if (results?.length) {
+        setupObserver(results);
+        if (!isAreaMode.value) loadCommentCounts();
     }
 });
 
-watch([() => route.query.chara, () => route.query.areas, () => route.query.area], ([newChara]) => {
+watch([() => route.query.chara, () => route.query.areas, () => route.query.area], async ([rawChara]) => {
+    const version = ++queryVersion;
+    const query = Array.isArray(rawChara) ? rawChara[0] : rawChara;
+    inputChara.value = query ?? '';
+    isLoading.value = !!query;
+    error.value = null;
+    resultData.value = null;
+    await loadHeaders();
+    if (version !== queryVersion) return;
     syncAreaFromRoute();
-    if (newChara) {
-        inputChara.value = newChara;
-        loadData(newChara, selectedAreaIds.value);
-    }
+    if (query) await loadData(query, selectedAreaIds.value, version);
+}, { immediate: true });
+
+onBeforeUnmount(() => {
+    queryVersion++;
+    observer?.disconnect();
 });
 
 </script>

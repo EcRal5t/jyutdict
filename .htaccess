@@ -8,7 +8,9 @@ DirectoryIndex index.html
 
 # Compress JSON at the web-server layer; PHP should not buffer/compress it.
 <IfModule mod_deflate.c>
-  AddOutputFilterByType DEFLATE application/json
+  <IfModule mod_filter.c>
+    AddOutputFilterByType DEFLATE application/json
+  </IfModule>
 </IfModule>
 
 <IfModule mod_rewrite.c>

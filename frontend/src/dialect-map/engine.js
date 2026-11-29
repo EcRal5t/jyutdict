@@ -132,6 +132,7 @@ export class MapEngine {
         this.onPointerUp = this.onPointerUp.bind(this);
         this.onWheel = this.onWheel.bind(this);
         this.onKey = this.onKey.bind(this);
+        this.resetSpace = () => { this.spaceDown = false; };
         canvas.addEventListener('pointerdown', this.onPointerDown);
         canvas.addEventListener('pointermove', this.onPointerMove);
         canvas.addEventListener('pointerup', this.onPointerUp);
@@ -144,6 +145,7 @@ export class MapEngine {
         canvas.addEventListener('contextmenu', (e) => e.preventDefault());
         window.addEventListener('keydown', this.onKey);
         window.addEventListener('keyup', this.onKey);
+        window.addEventListener('blur', this.resetSpace);
         this.resizeObserver = new ResizeObserver(() => this.resize());
         this.resizeObserver.observe(canvas.parentElement);
         this.resize();
@@ -156,6 +158,7 @@ export class MapEngine {
         this.resizeObserver.disconnect();
         window.removeEventListener('keydown', this.onKey);
         window.removeEventListener('keyup', this.onKey);
+        window.removeEventListener('blur', this.resetSpace);
         if (this.raf) cancelAnimationFrame(this.raf);
     }
 
@@ -624,13 +627,16 @@ export class MapEngine {
     // ---- input ----------------------------------------------------------------
 
     onKey(e) {
-        if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+        if (e.code === 'Space' && e.type === 'keyup') this.resetSpace();
+        if (e.defaultPrevented || e.type !== 'keydown') return;
+        const target = e.target;
+        if (target?.isContentEditable || target?.closest?.('input, textarea, select')) return;
         if (e.code === 'Space') {
-            this.spaceDown = e.type === 'keydown';
-            if (this.spaceDown) e.preventDefault();
+            if (target?.closest?.('button, a[href], summary, [role="button"], [role="checkbox"], [role="radio"]')) return;
+            this.spaceDown = true;
+            e.preventDefault();
             return;
         }
-        if (e.type !== 'keydown') return;
         const mod = e.ctrlKey || e.metaKey;
         if (mod && e.key.toLowerCase() === 'z') {
             e.preventDefault();

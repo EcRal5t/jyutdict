@@ -14,6 +14,8 @@ const POLL_HIDDEN_MS = 15000;
 const HEARTBEAT_MS = 15000;
 const SAVE_MS = 2500;
 const BATCH = 16; // must stay below PHP max_file_uploads (default 20)
+// Leave room for multipart headers and metadata within the 8 MiB request limit.
+const TILE_UPLOAD_BUDGET = 7 * 1024 * 1024;
 const EXPORT_DELAY_MS = 45000;
 const COMPOSITE_PROPS = ['parent_id', 'position', 'kind', 'visible', 'opacity', 'blend_mode', 'has_mask', 'mask_default'];
 
@@ -31,6 +33,22 @@ function errCode(err) {
 
 export function errMessage(err) {
     return err?.response?.data?.error || err?.message || String(err);
+}
+
+function* tileUploadBatches(entries) {
+    let batch = [];
+    let bytes = 0;
+    for (const tile of entries) {
+        const size = tile.blob?.size || 0;
+        if (batch.length && (batch.length === BATCH || bytes + size > TILE_UPLOAD_BUDGET)) {
+            yield batch;
+            batch = [];
+            bytes = 0;
+        }
+        batch.push(tile);
+        bytes += size;
+    }
+    if (batch.length) yield batch;
 }
 
 export class Session {
@@ -393,45 +411,35 @@ export class Session {
         const layer = this.state.layers[entries[0].l];
         if (!layer || !this.state.held.includes(layer.id)) throw new Error('編輯鎖已失效');
         const plane = entries[0].p;
-        const form = new FormData();
-        const base = {};
-        const empty = [];
-        const versions = new Map();
+        const encoded = [];
         try {
             for (const e of entries) {
                 e.uploading = true;
-                versions.set(e, e.version);
-                const key = `${e.x}_${e.y}`;
-                base[key] = e.base;
-                if (this.isEmpty(e, layer)) {
-                    empty.push(key);
-                } else {
-                    const blob = await new Promise((r) => e.canvas.toBlob(r, 'image/png'));
-                    if (!blob) throw new Error('圖塊 PNG 編碼失敗');
-                    form.append(`t_${key}`, blob, `${key}.png`);
+                const tile = { x: e.x, y: e.y, base: e.base, version: e.version, entry: e, blob: null };
+                if (!this.isEmpty(e, layer)) {
+                    tile.blob = await new Promise((r) => e.canvas.toBlob(r, 'image/png'));
+                    if (!tile.blob) throw new Error('圖塊 PNG 編碼失敗');
                 }
+                encoded.push(tile);
             }
-            form.append('layer_id', String(layer.id));
-            form.append('plane', String(plane));
-            form.append('session_key', this.sessionKey);
-            form.append('base', JSON.stringify(base));
-            form.append('empty', JSON.stringify(empty));
-            const res = await api.uploadTiles(form);
-            if (this.pollPromise) await this.pollPromise;
-            const newHash = new Map();
-            for (const [l, p, z, x, y, hash] of res.tiles || []) {
-                if (z === 0 && l === layer.id && p === plane) newHash.set(`${x}:${y}`, hash);
+            for (const batch of tileUploadBatches(encoded)) {
+                const res = await this.uploadTileBatch(layer.id, plane, batch);
+                if (this.pollPromise) await this.pollPromise;
+                const newHash = new Map();
+                for (const [l, p, z, x, y, hash] of res.tiles || []) {
+                    if (z === 0 && l === layer.id && p === plane) newHash.set(`${x}:${y}`, hash);
+                }
+                for (const { entry, x, y, version } of batch) {
+                    const hash = newHash.get(`${x}:${y}`);
+                    if (hash === undefined) throw new Error('伺服器未確認保存圖塊');
+                    entry.base = hash;
+                    if (entry.version === version) entry.dirty = false;
+                }
+                if (this.state.layers[layer.id] && this.state.seq < res.seq) {
+                    for (const [l, p, z, x, y, hash] of res.tiles || []) this.engine.store.setHash(l, p, z, x, y, hash);
+                }
+                // Only a complete poll can acknowledge changes from other editors.
             }
-            for (const e of entries) {
-                const h = newHash.get(`${e.x}:${e.y}`);
-                if (h === undefined) throw new Error('伺服器未確認保存圖塊');
-                e.base = h;
-                if (e.version === versions.get(e)) e.dirty = false;
-            }
-            if (this.state.layers[layer.id] && this.state.seq < res.seq) {
-                for (const [l, p, z, x, y, hash] of res.tiles || []) this.engine.store.setHash(l, p, z, x, y, hash);
-            }
-            // Only a complete poll can acknowledge changes from other editors.
         } finally {
             for (const e of entries) e.uploading = false;
             this.engine.store.releaseClean(entries);
@@ -439,18 +447,34 @@ export class Session {
     }
 
     async stageMerge(layerId, entries) {
+        const tiles = entries.map((entry) => ({
+            ...entry, base: this.engine.store.hash(layerId, 0, 0, entry.x, entry.y),
+        }));
+        const staged = [];
+        for (const batch of tileUploadBatches(tiles)) {
+            const res = await this.uploadTileBatch(layerId, 0, batch, true);
+            staged.push(...res.tiles);
+        }
+        return staged;
+    }
+
+    uploadTileBatch(layerId, plane, entries, stageMerge = false) {
         const form = new FormData();
         const base = {};
-        for (const { x, y, blob } of entries) {
+        const empty = [];
+        for (const { x, y, blob, base: hash } of entries) {
             const key = `${x}_${y}`;
-            base[key] = this.engine.store.hash(layerId, 0, 0, x, y);
-            form.append(`t_${key}`, blob, `${key}.png`);
+            base[key] = hash;
+            if (blob) form.append(`t_${key}`, blob, `${key}.png`);
+            else empty.push(key);
         }
-        form.append('action', 'stage_merge');
+        if (stageMerge) form.append('action', 'stage_merge');
         form.append('layer_id', String(layerId));
+        form.append('plane', String(plane));
         form.append('session_key', this.sessionKey);
         form.append('base', JSON.stringify(base));
-        return (await api.uploadTiles(form)).tiles;
+        form.append('empty', JSON.stringify(empty));
+        return api.uploadTiles(form);
     }
 
     isEmpty(e, layer) {
