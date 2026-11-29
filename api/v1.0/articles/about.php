@@ -47,7 +47,7 @@ if ($pages === null) {
 $articleId = $_GET['id'] ?? null;
 
 if (!$articleId) {
-    outputJson([
+    outputPublicJson([
         'pages' => array_map(function ($page) { unset($page['content']); return $page; }, $pages),
         'images_base' => $imagesBase
     ]);
@@ -80,7 +80,7 @@ $markdownContent = array_key_exists('content', $page) ? $page['content'] : file_
 $markdownContent = preg_replace('/\]\((?:\.\/)?img\//', '](_IMG_BASE_/', $markdownContent);
 $markdownContent = preg_replace('/src=["\'](?:\.\/)?img\//', 'src="_IMG_BASE_/', $markdownContent);
 
-outputJson([
+outputPublicJson([
     'id' => $page['id'],
     'title' => $page['title'],
     'file' => $page['file'],

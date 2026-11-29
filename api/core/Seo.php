@@ -227,7 +227,7 @@ function seoSheetEntryPage(PDO $dbh, $key, array $manifest) {
 }
 
 function seoSheetDirectoryPage(PDO $dbh, $number, array $manifest) {
-    $directory = jyutdictSheetDirectory($dbh, $number);
+    $directory = jyutdictSheetDirectory($dbh, $number, false);
     $path = jyutdictSheetDirectoryPath($number);
     if ($number > $directory['pages']) return ['title' => '找不到目錄頁｜' . $manifest['name'], 'description' => '此詞條目錄頁不存在。', 'canonical' => $path, 'html' => '<h1>找不到目錄頁</h1>', 'status' => 404, 'noindex' => true];
     $html = '<h1>泛粵詞條目錄 · 第 ' . $number . ' 頁</h1><ul>';
@@ -238,7 +238,7 @@ function seoSheetDirectoryPage(PDO $dbh, $number, array $manifest) {
     if ($number > 1) $html .= '<a href="' . jyutdictSheetDirectoryPath($number - 1) . '">上一頁</a> · ';
     $html .= $number . ' / ' . $directory['pages'];
     if ($number < $directory['pages']) $html .= ' · <a href="' . jyutdictSheetDirectoryPath($number + 1) . '">下一頁</a>';
-    return ['title' => '泛粵詞條目錄 · 第 ' . $number . ' 頁｜' . $manifest['name'], 'description' => '瀏覽泛粵特色字、釋義與方音的固定詞條頁，第 ' . $number . ' 頁。', 'canonical' => $path, 'html' => $html . '</nav>', 'status' => 200, 'noindex' => false];
+    return ['title' => '泛粵詞條目錄 · 第 ' . $number . ' 頁｜' . $manifest['name'], 'description' => '瀏覽泛粵特色字、釋義與方音的固定詞條頁，第 ' . $number . ' 頁。', 'canonical' => $path, 'html' => $html . '</nav>', 'status' => 200, 'noindex' => false, 'sheet_directory' => $directory];
 }
 
 function seoRenderHead(array $page, array $manifest) {

@@ -160,30 +160,34 @@ try {
     if ($areaId < 1) {
         throw new RuntimeException('area_id is required');
     }
+    if ($method === 'GET') {
+        $dbh->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        $dbh->beginTransaction();
+    }
     $area = phonologyRebuildArea($dbh, $areaId);
     phonologyRequireEditorImport($dbh, $area, $currentUserId, $currentUserRole);
 
     if ($method === 'GET') {
         $after = max(0, (int)($_GET['after'] ?? 0));
         $limit = min(2500, max(100, (int)($_GET['limit'] ?? 1500)));
+        $fetchLimit = $limit + 1;
         $stmt = $dbh->prepare(
             "SELECT `id`, `chara`, `initial`, `nuclei`, `coda`, `tone`, `note`
              FROM `common_entries`
              WHERE `area_id` = ? AND `id` > ?
              ORDER BY `id`
-             LIMIT {$limit}"
+             LIMIT {$fetchLimit}"
         );
         $stmt->execute([$areaId, $after]);
         $entries = $stmt->fetchAll(PDO::FETCH_ASSOC);
-        $next = null;
+        $hasMore = count($entries) > $limit;
+        if ($hasMore) array_pop($entries);
         foreach ($entries as &$entry) {
             $entry['id'] = (int)$entry['id'];
-            $next = $entry['id'];
         }
         unset($entry);
-        if (count($entries) < $limit) {
-            $next = null;
-        }
+        $next = $hasMore ? $entries[$limit - 1]['id'] : null;
+        $dbh->commit();
         outputJson(['area' => $area, 'entries' => $entries, 'next_after' => $next]);
     }
 
@@ -270,6 +274,7 @@ try {
         throw $error;
     }
 } catch (Throwable $error) {
+    if ($dbh->inTransaction()) $dbh->rollBack();
     $message = $error->getMessage();
     $status = stripos($message, 'not found') !== false ? 404 :
         (stripos($message, 'changed') !== false ? 409 : 400);

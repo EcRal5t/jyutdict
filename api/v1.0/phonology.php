@@ -54,15 +54,14 @@ if (!$row) {
 }
 
 $etag = '"' . strtolower($row['payload_hash']) . '"';
+header('ETag: ' . $etag);
+header('Cache-Control: public, max-age=86400, stale-while-revalidate=604800');
+header('Last-Modified: ' . gmdate('D, d M Y H:i:s', strtotime($row['created_at'])) . ' GMT');
 if (isset($_SERVER['HTTP_IF_NONE_MATCH']) && trim($_SERVER['HTTP_IF_NONE_MATCH']) === $etag) {
     http_response_code(304);
-    header('ETag: ' . $etag);
     exit;
 }
 header('Content-Type: application/vnd.jyutdict.phonology+json; charset=utf-8');
 header('Content-Encoding: gzip');
 header('Content-Length: ' . (int)$row['compressed_bytes']);
-header('ETag: ' . $etag);
-header('Cache-Control: public, max-age=86400, stale-while-revalidate=604800');
-header('Last-Modified: ' . gmdate('D, d M Y H:i:s', strtotime($row['created_at'])) . ' GMT');
 echo $row['payload_gzip'];

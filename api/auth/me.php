@@ -9,22 +9,23 @@
  * - 未登录：{ "user": null }
  */
 
-include_once(__DIR__ . '/../core/session.php');
-startAppSession();
 header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+require_once __DIR__ . '/../core/helpers.php';
 
-include_once(__DIR__ . '/../core/db.php');
-include_once(__DIR__ . '/../core/helpers.php');
-include_once(__DIR__ . '/../core/LocationArticleIdentity.php');
-include_once(__DIR__ . '/../middleware/csrf.php');
+if (!isset($_COOKIE[session_name()])) {
+    outputJson(['user' => null]);
+}
 
-
-
-// 检查 Session
+require_once __DIR__ . '/../core/Session.php';
+startAppSession();
 if (!isset($_SESSION['user_id'])) {
     outputJson(['user' => null]);
 }
 
+require_once __DIR__ . '/../core/db.php';
+require_once __DIR__ . '/../core/LocationArticleIdentity.php';
+require_once __DIR__ . '/../middleware/csrf.php';
 $userId = $_SESSION['user_id'];
 
 try {
