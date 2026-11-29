@@ -9,6 +9,7 @@
     "test:seo": "node --test scripts/seo.test.mjs",
     "generate:phonology-data": "node scripts/generate-phonology-data.mjs",
     "check:phonology-data": "node scripts/generate-phonology-data.mjs --check",
+    "generate:detail-basemap": "node scripts/generate-detail-basemap.mjs",
     "postbuild": "node scripts/deploy.js",
     "preview": "vite preview"
   },

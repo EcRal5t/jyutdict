@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted, watch, computed } from 'vue';
+import { ref, onMounted, watch, computed, defineAsyncComponent } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import DetailApi from '@/api/detail.js';
 import commentsApi from '@/api/comments.js';
@@ -12,6 +12,16 @@ import AreaColorBadge from '@/components/common/AreaColorBadge.vue';
 import { parseAreaColors } from '@/utils/areaColor.js';
 import { updateCurrentSeo } from '@/utils/seo.js';
 import LoadingBlocks from '@/components/common/LoadingBlocks.vue';
+
+const DetailMapModal = defineAsyncComponent(() => import('@/components/detail/map/DetailMapModal.vue'));
+const mapEntry = ref(null);
+const mapOpen = ref(false);
+
+const openMap = (entry, trigger) => {
+    trigger.focus({ preventScroll: true });
+    mapEntry.value = entry;
+    mapOpen.value = true;
+};
 
 // 評論側邊欄
 const commentSidebarVisible = ref(false);
@@ -55,6 +65,7 @@ const isLoading = ref(false);
 const error = ref(null);
 const resultData = ref(null);
 const showIPA = ref(true);
+const hoveredLocationByChar = ref({});
 const areaPickerOpen = ref(false);
 const selectedAreaIds = ref([]);
 const draftAreaIds = ref([]);
@@ -276,6 +287,9 @@ const scrollToChar = (idx) => {
 };
 
 watch(resultData, () => {
+    mapOpen.value = false;
+    mapEntry.value = null;
+    hoveredLocationByChar.value = {};
     if (resultData.value && resultData.value.length > 0) {
         setupObserver();
         if (isAreaMode.value) {
@@ -452,7 +466,12 @@ watch([() => route.query.chara, () => route.query.areas, () => route.query.area]
                                         here we assume entry.location is already an array of location objects.
                                         AreaTable expects flat array.
                                     -->
-                                    <AreaTable :data="entry.location.flat()" :show-i-p-a="showIPA" :compact="isAreaMode">
+                                    <AreaTable
+                                        :data="entry.location.flat()"
+                                        :show-i-p-a="showIPA"
+                                        :compact="isAreaMode"
+                                        @hover-location="(locId) => (hoveredLocationByChar[entry.chara] = locId)"
+                                    >
                                         <template v-if="isAreaMode" #actions>
                                             <RelativeLinks :chara="entry.chara" compact compact-label="查" />
                                         </template>
@@ -487,7 +506,11 @@ watch([() => route.query.chara, () => route.query.areas, () => route.query.area]
 
                                 <!-- Map (Separate container) -->
                                 <div v-if="entry.location && entry.location.length > 0" class="p-4">
-                                    <DetailMap :locations="entry.location" />
+                                    <DetailMap
+                                        :locations="entry.location"
+                                        :highlighted-location-id="hoveredLocationByChar[entry.chara] ?? null"
+                                        @open-map="openMap(entry, $event)"
+                                    />
                                 </div>
 
                                 <!-- Links -->
@@ -501,6 +524,16 @@ watch([() => route.query.chara, () => route.query.areas, () => route.query.area]
                 </div>
             </div>
         </div>
+
+        <DetailMapModal
+            v-if="mapEntry"
+            :visible="mapOpen"
+            :initial-chara="mapEntry.chara"
+            :locations="mapEntry.location"
+            :all-entries="resultData"
+            :show-i-p-a="showIPA"
+            @close="mapOpen = false"
+        />
 
         <!-- 評論側邊欄 -->
         <CommentSidebar

@@ -1,166 +1,181 @@
 <script setup>
-import { onMounted, ref, watch } from 'vue';
-import { getPrimaryAreaColor, getAreaColorGradient, getContrastTextColor } from '@/utils/areaColor.js';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import VectorMapCanvas from '@/components/detail/map/VectorMapCanvas.vue';
+import { useIsDark } from '@/composables/useIsDark.js';
+import { isValidGeoLocation, projectLonLat } from '@/utils/detailMapProjection.js';
+import { formatLocationLabel, normalizeLocationSenses } from '@/utils/mapReadings.js';
+import { getAreaPillStyle } from '@/utils/mapSyllableColoring.js';
 
 const props = defineProps({
-  locations: {
-    type: Array,
-    required: true
-  }
+    locations: {
+        type: Array,
+        required: true,
+    },
+    highlightedLocationId: {
+        type: [Number, String],
+        default: null,
+    },
 });
 
-const mapContainer = ref(null);
-let map = null;
+const emit = defineEmits(['open-map']);
+const { isDark } = useIsDark();
+const hostRef = ref(null);
+const isInViewport = ref(false);
+const selectedId = ref(null);
 
-const initMap = () => {
-    if (!window.L || !mapContainer.value) return;
-    
-    const leftup = L.latLng('26.938400','105.819028'); 
-    const rightdown = L.latLng('17.119569','115.883134');
-    const bounds = L.latLngBounds(leftup,rightdown);
-    
-    if (map) map.remove();
-    
-    map = L.map(mapContainer.value, {
-        maxBounds: bounds,
-        minZoom: 6,
-        maxZoom: 12
-    }).setView([22.6, 111], 7);
-    map.attributionControl.setPrefix('');
+let io = null;
 
-    L.tileLayer('https://api.mapbox.com/styles/v1/{id}/tiles/256/{z}/{x}/{y}@2x?access_token={accessToken}', {
-        tms: false,
-        id: 'zenam/cjzk0fd9k0esv1csaqrxhiemj',
-        accessToken: 'pk.eyJ1IjoiemVuYW0iLCJhIjoiY2p4bjh5MjFxMGM4aTNobGF0dXNoejlseiJ9.BPrObTer-_5w5L3oEaEWfQ',
-        attribution: '©Mapbox | Performed By Lingnaam Jyutjam'
-    }).addTo(map);
-    
-    // Group by coordinates to handle exact overlaps
-    const coordMap = new Map();
-    props.locations.forEach(entry => {
-        if (entry.latitude && entry.longitude) {
-            const key = `${entry.latitude},${entry.longitude}`;
-            if (!coordMap.has(key)) coordMap.set(key, []);
-            coordMap.get(key).push(entry);
-        }
+const previewForceExpandIds = computed(() => {
+    const set = new Set();
+    if (props.highlightedLocationId !== null && props.highlightedLocationId !== undefined) {
+        set.add(props.highlightedLocationId);
+    }
+    return set;
+});
+
+// 預覽地圖保持克制：僅渲染有效座標點，保留背景色與擴展粵拼
+const previewItems = computed(() => {
+    const geoLocs = (props.locations || []).filter(isValidGeoLocation);
+    return geoLocs.map((loc) => {
+        const [px, py] = projectLonLat(Number(loc.longitude), Number(loc.latitude));
+        const senses = normalizeLocationSenses(loc);
+        const fullLines = senses.map((s) => s.prons.map((p) => p.raw).join('·'));
+        const displayLines = fullLines.slice(0, 2);
+        const extraCount = Math.max(0, fullLines.length - 2);
+        const areaStyle = getAreaPillStyle(loc.color, isDark.value);
+
+        return {
+            id: loc.id,
+            px,
+            py,
+            locationLabel: formatLocationLabel(loc),
+            fullSummary: fullLines.join('\n') || '—',
+            displayLines,
+            extraCount,
+            hasLeftStrip: false,
+            dotColors: areaStyle.colors,
+            lineItems: displayLines.map((text) => ({ text })),
+            pillVisual: {
+                bg: areaStyle.bg,
+                text: areaStyle.text,
+                border: areaStyle.border,
+                leftColors: null,
+            },
+            dimmed: false,
+            rawLoc: loc,
+        };
     });
-
-    coordMap.forEach((entries, key) => {
-        const [latStr, lngStr] = key.split(',');
-        const baseLat = parseFloat(latStr);
-        const baseLng = parseFloat(lngStr);
-        
-        // Render base circle if needed (just once per location?)
-        // Or for each entry? If same location, maybe just one cycle?
-        // Let's draw one circle per unique location to avoid Z-fighting opacity
-        const primaryColor = getPrimaryAreaColor(entries[0].color);
-        L.circle([baseLat, baseLng], {
-             color: primaryColor,
-             fillColor: primaryColor,
-             fillOpacity: 0.5,
-             radius: 1000
-        }).addTo(map);
-
-        // Spread markers if multiple at same spot
-        entries.forEach((entry, idx) => {
-            let lat = baseLat;
-            let lng = baseLng;
-            
-            // Simple Spiral/Jitter for exact overlaps
-            if (entries.length > 1) {
-                const angle = (idx / entries.length) * 2 * Math.PI;
-                const radius = 0.15; // approximate degrees offset? No, that's huge. 0.05 is better.
-                // Actually 0.05 deg is about 5km.
-                // We want visual separation.
-                // Let's use a small offset like 0.02
-                const offset = 0.02 + (0.01 * idx); 
-                // Spiral out
-                lat = baseLat + (Math.sin(angle) * offset * 0.7); // flatten slightly for perspective?
-                lng = baseLng + (Math.cos(angle) * offset);
-            }
-
-            const prons = (entry['粵拼'] || []).join('<br>');
-            const bgGradient = getAreaColorGradient(entry.color);
-            const textColor = getContrastTextColor(entry.color);
-            const html = `
-                <div class='locale-label' style='background: ${bgGradient};'>
-                    <span style='color: ${textColor}'>${prons}</span>
-                </div>
-            `;
-            
-            const marker = L.marker([lat, lng], {
-                 draggable: true, // Allow user to fix overlaps manually
-                 icon: L.divIcon({
-                     className: 'divIconDefault',
-                     html: html,
-                     iconSize: [60, 24]
-                 })
-            }).addTo(map);
-
-            // Leader line
-            let polyline = null;
-            const updateLine = () => {
-                const curLatLng = marker.getLatLng();
-                if (curLatLng.lat !== baseLat || curLatLng.lng !== baseLng) {
-                     if (polyline) map.removeLayer(polyline);
-                     polyline = L.polyline([[baseLat, baseLng], curLatLng], {
-                         color: getPrimaryAreaColor(entry.color),
-                         weight: 2.5,
-                         dashArray: '5, 5',
-                         opacity: 0.6
-                     }).addTo(map);
-                }
-            };
-            
-            // Initial line if offset
-            if (entries.length > 1) updateLine();
-
-            marker.on('drag', updateLine);
-        });
-    });
-};
+});
 
 onMounted(() => {
-    if (window.L) {
-        initMap();
-    } else {
-        const timer = setInterval(() => {
-            if (window.L) {
-                initMap();
-                clearInterval(timer);
+    const el = hostRef.value;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+        isInViewport.value = true;
+        return;
+    }
+    io = new IntersectionObserver(
+        (entries) => {
+            if (entries.some((e) => e.isIntersecting)) {
+                isInViewport.value = true;
+                io?.disconnect();
+                io = null;
             }
-        }, 100);
+        },
+        { rootMargin: '220px' }
+    );
+    io.observe(el);
+});
+
+onBeforeUnmount(() => {
+    if (io) {
+        io.disconnect();
+        io = null;
     }
 });
-
-watch(() => props.locations, () => {
-    initMap();
-});
-
 </script>
 
 <template>
-  <div class="glass w-full h-[400px] rounded-lg overflow-hidden relative">
-      <div ref="mapContainer" class="w-full h-full z-0"></div>
-  </div>
-</template>
+    <div ref="hostRef">
+        <div class="flex items-center justify-between gap-2 mb-3">
+            <h3 class="jd-section-title text-lg flex items-center gap-2">
+                <span>方音分佈</span>
+            </h3>
+            <button
+                type="button"
+                class="jd-btn-ghost px-2.5 py-1 text-xs font-bold flex items-center gap-1"
+                aria-haspopup="dialog"
+                @click="emit('open-map', $event.currentTarget)"
+            >
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8V4h4M20 8V4h-4M4 16v4h4M20 16v4h-4" />
+                </svg>
+                <span>展開大圖</span>
+            </button>
+        </div>
 
-<style>
-.locale-label {
-    padding: 1px 4px;
-    border-radius: 2px;
-    position: relative;
-    text-align: center;
-    white-space: nowrap;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.2);
-    font-size: 11px;
-    font-family: monospace;
-    opacity: 0.8;
-    border: 1px solid rgba(255,255,255,0.3);
-}
-/* Ensure marker handles pointer events */
-.leaflet-marker-icon {
-    background: transparent;
-    border: none;
-}
-</style>
+        <div
+            class="w-full h-[290px] sm:h-[360px] xl:h-[390px] border border-slate-200 dark:border-slate-700 bg-[#DFE8EA] dark:bg-slate-900 rounded-none overflow-hidden relative"
+        >
+            <VectorMapCanvas
+                v-if="isInViewport && previewItems.length > 0"
+                :items="previewItems"
+                view-mode="smart"
+                :cooperative-gestures="true"
+                :highlighted-id="highlightedLocationId"
+                :selected-id="selectedId"
+                :force-expand-ids="previewForceExpandIds"
+                :smart-threshold-px="36"
+                :show-city-names="true"
+                :show-hover-tooltip="true"
+                :is-dark="isDark"
+                @select-location="(n) => (selectedId = selectedId === n.id ? null : n.id)"
+            >
+                <template #controls="{ zoomIn, zoomOut, resetView }">
+                    <div
+                        class="absolute top-2.5 left-2.5 z-20 flex flex-col border border-slate-300 dark:border-slate-600 bg-white/95 dark:bg-slate-800/95 shadow-[2px_2px_0_rgba(0,0,0,0.12)]"
+                    >
+                        <button
+                            type="button"
+                            class="w-7 h-7 flex items-center justify-center text-sm font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 border-b border-slate-200 dark:border-slate-700"
+                            title="放大"
+                            @click.stop="zoomIn"
+                        >
+                            +
+                        </button>
+                        <button
+                            type="button"
+                            class="w-7 h-7 flex items-center justify-center text-sm font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 border-b border-slate-200 dark:border-slate-700"
+                            title="縮小"
+                            @click.stop="zoomOut"
+                        >
+                            −
+                        </button>
+                        <button
+                            type="button"
+                            class="w-7 h-7 flex items-center justify-center text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                            title="復位全圖"
+                            @click.stop="resetView"
+                        >
+                            全
+                        </button>
+                    </div>
+                </template>
+            </VectorMapCanvas>
+
+            <div
+                v-else-if="previewItems.length === 0"
+                class="w-full h-full flex items-center justify-center text-xs text-slate-400 dark:text-slate-500"
+            >
+                此字暫無具地理座標的方言點
+            </div>
+
+            <div
+                v-else
+                class="w-full h-full flex items-center justify-center text-xs text-slate-400 dark:text-slate-500"
+            >
+                捲動至此載入地圖…
+            </div>
+        </div>
+
+    </div>
+</template>

@@ -8,6 +8,7 @@ import LoadingBlocks from '@/components/common/LoadingBlocks.vue'
 
 const props = defineProps({
     locationName: { type: String, required: true },  // 地点名称
+    closeOnEscape: { type: Boolean, default: true },
 })
 
 const emit = defineEmits(['close'])
@@ -66,7 +67,9 @@ watch(() => props.locationName, () => {
 }, { immediate: true })
 
 // 挂载时监听键盘事件
-onMounted(() => document.addEventListener('keydown', onKeydown))
+onMounted(() => {
+    if (props.closeOnEscape) document.addEventListener('keydown', onKeydown)
+})
 onUnmounted(() => document.removeEventListener('keydown', onKeydown))
 </script>
 

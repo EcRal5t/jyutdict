@@ -20,6 +20,8 @@ const props = defineProps({
   }
 });
 
+const emit = defineEmits(['hover-location']);
+
 const modalLocationName = ref('')
 const showModal = ref(false)
 const hoveredLocationKey = ref(null)
@@ -154,6 +156,7 @@ const tableRows = computed(() => {
         senses.forEach((sense, senseIndex) => {
             rows.push({
                 id: globalRowIndex++,
+                locId: loc.id,
                 locData: senseIndex === 0 ? {
                     key: loc.id ?? `${articleName}-${locIndex}`,
                     id: loc.id,
@@ -208,7 +211,9 @@ onBeforeUnmount(() => {
           <tbody class="divide-y divide-slate-200 dark:divide-slate-700">
               <tr v-for="row in tableRows" :key="row.id"
                   class="hover:bg-slate-50 dark:hover:bg-slate-700/40 transition-colors duration-100 group"
-                  :class="{ 'relative z-[80]': row.locData && hoveredLocationKey === row.locData.key }">
+                  :class="{ 'relative z-[80]': row.locData && hoveredLocationKey === row.locData.key }"
+                  @mouseenter="emit('hover-location', row.locId)"
+                  @mouseleave="emit('hover-location', null)">
                   
                   <!-- Location Cell -->
                   <td v-if="row.locData" 
