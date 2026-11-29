@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import api from '@/api/dialectMap.js';
 import { useAuthStore } from '@/stores/auth.js';
@@ -8,6 +8,49 @@ const auth = useAuthStore();
 const info = ref(null);
 const error = ref(null);
 const full = ref(false);
+const previewFailed = ref(false);
+const previewIsOriginal = ref(false);
+const originalRequested = ref(false);
+const originalReady = ref(false);
+
+const previewSizes = '(min-width: 1536px) 1502px, (min-width: 1280px) 1246px, (min-width: 1024px) 990px, '
+    + '(min-width: 768px) 734px, (min-width: 640px) 606px, calc(100vw - 34px)';
+const previewSrcset = computed(() => previewFailed.value ? '' :
+    (info.value?.previews ?? []).map(({ url, width }) => `${url} ${width}w`).join(', '));
+const useOriginalInPicture = computed(() => !previewSrcset.value || previewIsOriginal.value);
+const showLoadedOriginal = computed(() => full.value && originalReady.value);
+
+function toggleSize() {
+    full.value = !full.value;
+    if (full.value && !useOriginalInPicture.value) originalRequested.value = true;
+}
+
+function onPreviewLoad({ target }) {
+    previewIsOriginal.value = target.currentSrc === target.src;
+}
+
+function onPreviewError() {
+    if (useOriginalInPicture.value) {
+        error.value = '地圖暫時無法載入。';
+    } else {
+        previewFailed.value = true;
+    }
+}
+
+async function onOriginalLoad({ target }) {
+    try {
+        await target.decode();
+        if (target.isConnected) originalReady.value = true;
+    } catch {
+        if (target.isConnected) onOriginalError();
+    }
+}
+
+function onOriginalError() {
+    originalRequested.value = false;
+    originalReady.value = false;
+    full.value = false;
+}
 
 onMounted(async () => {
     try {
@@ -31,13 +74,20 @@ onMounted(async () => {
             <div class="flex items-center gap-3 text-sm text-gray-500">
                 <span>最後更新：{{ String(info.updated_at).slice(0, 10) }}</span>
                 <span class="flex-1"></span>
-                <button type="button" class="px-2 py-1 border border-gray-400 hover:border-accent hover:text-accent" @click="full = !full">
+                <button type="button" class="px-2 py-1 border border-gray-400 hover:border-accent hover:text-accent" @click="toggleSize">
                     {{ full ? '適合寬度' : '原始大小' }}
                 </button>
             </div>
             <div class="border border-gray-300 dark:border-slate-700 shadow-[4px_4px_0_rgba(0,0,0,0.08)] overflow-auto max-h-[80vh] bg-[#c7b394]">
-                <img :src="info.url" :width="info.width" :height="info.height" alt="粵語方言分區地圖"
-                    :class="full ? 'max-w-none' : 'w-full h-auto'" decoding="async" />
+                <picture v-show="!showLoadedOriginal">
+                    <source v-if="previewSrcset" :type="info.preview_type" :srcset="previewSrcset" :sizes="previewSizes" />
+                    <img :src="info.url" :width="info.width" :height="info.height" alt="粵語方言分區地圖"
+                        :class="full && useOriginalInPicture ? 'max-w-none' : 'w-full h-auto'" decoding="async"
+                        @load="onPreviewLoad" @error="onPreviewError" />
+                </picture>
+                <img v-if="originalRequested" v-show="showLoadedOriginal" :src="info.url"
+                    :width="info.width" :height="info.height" alt="粵語方言分區地圖" class="max-w-none"
+                    decoding="async" @load="onOriginalLoad" @error="onOriginalError" />
             </div>
         </template>
         <p v-else class="text-gray-500">載入中…</p>
