@@ -22,13 +22,14 @@ function jyutdictSheetIndexWhere() {
     return "`鍵` REGEXP '^>[0-9]{1,15}$' AND TRIM(COALESCE(`釋義`, '')) <> '' AND TRIM(COALESCE(`釋`, '')) <> ''";
 }
 
-function jyutdictSheetDirectory(PDO $dbh, $page) {
+function jyutdictSheetDirectory(PDO $dbh, $page, $includeFullMeaning = true) {
     $total = (int)$dbh->query('SELECT COUNT(*) FROM `j_faamjyut` WHERE ' . jyutdictSheetIndexWhere())->fetchColumn();
     $pages = max(1, (int)ceil($total / 100));
     $rows = [];
     if ($page >= 1 && $page <= $pages) {
         $offset = ($page - 1) * 100;
-        $rows = $dbh->query('SELECT `鍵`, `繁`, `綜`, `釋`, `釋義` FROM `j_faamjyut` WHERE '
+        $columns = '`鍵`, `繁`, `綜`, `釋`' . ($includeFullMeaning ? ', `釋義`' : '');
+        $rows = $dbh->query('SELECT ' . $columns . ' FROM `j_faamjyut` WHERE '
             . jyutdictSheetIndexWhere() . " ORDER BY `鍵` LIMIT 100 OFFSET {$offset}")->fetchAll(PDO::FETCH_ASSOC);
     }
     return ['page' => $page, 'pages' => $pages, 'total' => $total, 'entries' => $rows];

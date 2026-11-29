@@ -1,15 +1,16 @@
 <script setup>
-import { ref, onMounted, reactive, watch } from 'vue';
+import { defineAsyncComponent, ref, onMounted, onBeforeUnmount, reactive, watch } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
 import SheetApi from '@/api/sheet.js';
 import commentsApi from '@/api/comments.js';
 import articlesApi from '@/api/articles.js';
 import ResultCard from '@/components/ResultCard.vue';
-import CommentSidebar from '@/components/CommentSidebar.vue';
 import { sheetEntryMeta } from '@/utils/sheetEntry.js';
 import { updateCurrentSeo } from '@/utils/seo.js';
 import seoCatalog from 'virtual:jyutdict-seo';
 import LoadingBlocks from '@/components/common/LoadingBlocks.vue';
+
+const CommentSidebar = defineAsyncComponent(() => import('@/components/CommentSidebar.vue'));
 
 // 評論側邊欄
 const commentSidebarVisible = ref(false);
@@ -28,12 +29,13 @@ const openSheetComments = (sheetKey) => {
 const commentCounts = ref({});
 
 const loadCommentCounts = async () => {
-    const keys = results.value.map(r => r['鍵']).filter(Boolean);
+    const currentResults = results.value;
+    const keys = currentResults.map(r => r['鍵']).filter(Boolean);
     if (keys.length === 0) return;
 
     try {
         const res = await commentsApi.getCounts('sheet', keys);
-        commentCounts.value = res.data.counts || {};
+        if (currentResults === results.value) commentCounts.value = res.data.counts || {};
     } catch (e) {
         console.error('Failed to load comment counts', e);
     }
@@ -47,7 +49,8 @@ const router = useRouter();
 const route = useRoute();
 
 const query = ref('');
-const location = ref('');
+const defaultColumn = '檢';
+const location = ref(defaultColumn);
 const isFuzzy = ref(true);
 const isTrim = ref(true);
 const isRegex = ref(false);
@@ -61,6 +64,15 @@ const isLoading = ref(false);
 const error = ref(null);
 
 const locations = ref([]);
+let headersRequest;
+let resultRequest = 0;
+let resultController;
+
+const startResultRequest = () => {
+    resultController?.abort();
+    resultController = new AbortController();
+    return ++resultRequest;
+};
 
 // Initialize state from URL
 const initFromUrl = () => {
@@ -107,7 +119,7 @@ const loadHeaders = async () => {
 
             // Default select to '檢' if not set
             if (!location.value) {
-                location.value = '檢';
+                location.value = defaultColumn;
             }
         }
     } catch (e) {
@@ -117,6 +129,8 @@ const loadHeaders = async () => {
 
 const performSearch = async () => {
     if (route.name === 'sheet-entry') return syncToUrl();
+    const request = startResultRequest();
+    const signal = resultController.signal;
     isLoading.value = true;
     error.value = null;
     try {
@@ -128,7 +142,7 @@ const performSearch = async () => {
         let data;
         if (!q) {
             // 空查詢 → 隨機返回
-            const res = await SheetApi.getRandom(10);
+            const res = await SheetApi.getRandom(10, signal);
             data = res.data;
         } else {
             // 如果查詢內容包含非 ASCII 字符（漢字），查「字頭」列
@@ -153,10 +167,12 @@ const performSearch = async () => {
                 col: col,
                 mode: mode,
                 limit: 50
-            });
+            }, signal);
             data = res.data;
         }
 
+        await headersRequest;
+        if (request !== resultRequest) return;
         if (data.error) {
             error.value = data.error;
         } else if (Array.isArray(data)) {
@@ -172,6 +188,7 @@ const performSearch = async () => {
 
             results.value = rows;
             resultsVersion.value++;
+            commentCounts.value = {};
 
             // 加載評論數量
             loadCommentCounts();
@@ -179,10 +196,11 @@ const performSearch = async () => {
             if (rows.length === 0) error.value = "未找到結果。";
         }
     } catch (e) {
+        if (request !== resultRequest) return;
         error.value = "查詢出錯，請檢查輸入或稍後再試。";
         console.error(e);
     } finally {
-        isLoading.value = false;
+        if (request === resultRequest) isLoading.value = false;
     }
 };
 
@@ -200,7 +218,6 @@ const calculateDensityScore = (rowData) => {
     return score;
 };
 
-let entryRequest = 0;
 const updateEntrySeo = (row, path) => {
     const meta = sheetEntryMeta(row, seoCatalog.name);
     const filtered = Object.keys(route.query).some(k => !k.startsWith('utm_') && !['gclid', 'fbclid'].includes(k));
@@ -210,15 +227,16 @@ const updateEntrySeo = (row, path) => {
 const loadEntry = async () => {
     const key = route.params.key;
     const path = route.path;
-    const request = ++entryRequest;
+    const request = startResultRequest();
     results.value = [];
     commentCounts.value = {};
     commentSidebarVisible.value = false;
     isLoading.value = true;
     error.value = null;
     try {
-        const { data } = await SheetApi.getByKey(`>${key}`);
-        if (request !== entryRequest) return;
+        const { data } = await SheetApi.getByKey(`>${key}`, resultController.signal);
+        await headersRequest;
+        if (request !== resultRequest) return;
         results.value = Array.isArray(data) ? data : [];
         resultsVersion.value++;
         if (results.value.length) {
@@ -231,16 +249,16 @@ const loadEntry = async () => {
             updateCurrentSeo({ noindex: true }, path);
         }
     } catch (e) {
-        if (request === entryRequest) error.value = '查詢出錯，請檢查輸入或稍後再試。';
+        if (request === resultRequest) error.value = '查詢出錯，請檢查輸入或稍後再試。';
     } finally {
-        if (request === entryRequest) isLoading.value = false;
+        if (request === resultRequest) isLoading.value = false;
     }
 };
 
-onMounted(async () => {
+onMounted(() => {
     initFromUrl();
-    await loadHeaders();
-    await articlesApi.getArticleList().catch(() => {}); // 地點文章暫時不可用時仍顯示字表
+    headersRequest = loadHeaders();
+    articlesApi.getArticleList().catch(() => {});
     // 無論是否有查詢參數，都執行搜索（空查詢會觸發隨機返回）
     if (route.name === 'sheet-entry') loadEntry();
     else performSearch();
@@ -249,10 +267,14 @@ onMounted(async () => {
 watch(() => route.params.key, (key, previous) => {
     if (key && key !== previous) loadEntry();
     else if (!key && previous) {
-        ++entryRequest;
         initFromUrl();
         performSearch();
     }
+});
+
+onBeforeUnmount(() => {
+    resultRequest++;
+    resultController?.abort();
 });
 
 watch(() => route.fullPath, () => {
@@ -406,6 +428,7 @@ watch(() => route.fullPath, () => {
 
         <!-- 評論側邊欄 -->
         <CommentSidebar
+            v-if="commentTarget"
             type="sheet"
             :target="commentTarget"
             :visible="commentSidebarVisible"

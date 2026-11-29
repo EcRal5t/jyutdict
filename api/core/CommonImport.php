@@ -466,6 +466,8 @@ function jyutdictCommonImportPublish(PDO $dbh, $jobId, $ownerId) {
             'release_no' => $releaseNo,
             'entry_count' => $snapshot['entry_count'],
             'character_count' => $snapshot['character_count'],
+            'content_hash' => $snapshot['hash'],
+            'location_name' => implode('', array_filter([$area['second'], $area['third']])) ?: (string)$area['first'],
         ];
     } catch (Throwable $error) {
         if ($dbh->inTransaction()) {

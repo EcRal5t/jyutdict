@@ -11,11 +11,15 @@ function loadMiddleChinese() {
                 if (!response.ok) throw new Error('中古音資料載入失敗')
                 return response.json()
             })
+            .catch(error => {
+                middleChinesePromise = null
+                throw error
+            })
     }
     return middleChinesePromise
 }
 
-export async function rebuildLocationPhonology(areaId, onProgress = null, importJobId = '') {
+async function loadEntries(areaId, onProgress, importJobId) {
     const entries = []
     let after = 0
     let area = null
@@ -29,7 +33,14 @@ export async function rebuildLocationPhonology(areaId, onProgress = null, import
         entries.push(...response.data.entries)
         after = response.data.next_after
     } while (after)
-    const middleChinese = await loadMiddleChinese()
+    return { entries, area }
+}
+
+export async function rebuildLocationPhonology(areaId, onProgress = null, importJobId = '', source = null) {
+    const [{ entries, area }, middleChinese] = await Promise.all([
+        source ?? loadEntries(areaId, onProgress, importJobId),
+        loadMiddleChinese(),
+    ])
     const payload = await runCommonWorker('build-phonology', {
         entries,
         middleChinese,

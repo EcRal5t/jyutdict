@@ -81,6 +81,12 @@ jobs:
           rm -rf /tmp/dist/frontend
 
           if [ "${{ steps.changes.outputs.frontend_changed }}" = "true" ]; then
+            if git show-ref --verify --quiet refs/remotes/origin/dist; then
+              mapfile -t previous < <(git show origin/dist:data/assets-current.txt 2>/dev/null || git ls-tree --name-only origin/dist:assets)
+              if ((${#previous[@]})); then
+                git archive origin/dist -- "${previous[@]/#/assets/}" | tar -x -C /tmp/dist
+              fi
+            fi
             cp -r assets/ index.html favicon.ico /tmp/dist/
           else
             git fetch origin dist

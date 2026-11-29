@@ -5,12 +5,28 @@ ErrorDocument 403 "Forbidden"
 ErrorDocument 404 "Not Found"
 DirectoryIndex disabled
 DirectoryIndex index.html
+Options -MultiViews
 
-# Compress JSON at the web-server layer; PHP should not buffer/compress it.
+<IfModule mod_dir.c>
+  <If "%{REQUEST_URI} == '/api/v1.0/articles'">
+    DirectorySlash Off
+  </If>
+</IfModule>
+
+# Compress text at the web-server layer.
 <IfModule mod_deflate.c>
   <IfModule mod_filter.c>
-    AddOutputFilterByType DEFLATE application/json
+    AddOutputFilterByType DEFLATE text/html text/plain text/css text/javascript application/javascript application/json application/xml image/svg+xml
   </IfModule>
+</IfModule>
+
+<IfModule mod_headers.c>
+  <FilesMatch "-[A-Za-z0-9_-]{8,}\.(js|css|woff2)$">
+    Header set Cache-Control "public, max-age=31536000, immutable"
+  </FilesMatch>
+  <FilesMatch "^(?:detail-basemap(?:-counties)?\.v[0-9]+\.json|middle-chinese\.v[0-9]+\.json|basemap-gzip\.v[0-9]+\.bin)$">
+    Header set Cache-Control "public, max-age=3600"
+  </FilesMatch>
 </IfModule>
 
 <IfModule mod_rewrite.c>
@@ -53,7 +69,7 @@ DirectoryIndex index.html
   RewriteRule ^api/v1\.0/detail$ api/v1.0/detail.php [L]
   RewriteRule ^api/v1\.0/phonology$ api/v1.0/phonology.php [L]
   RewriteRule ^api/v1\.0/articles/about$ api/v1.0/articles/about.php [L]
-  RewriteRule ^api/v1\.0/articles/?$ api/v1.0/articles/index.php [L]
+  RewriteRule ^api/v1\.0/articles/?$ api/v1.0/articles/index.php [END]
   RewriteRule ^api/v1\.0/comments/char$ api/v1.0/comments/char.php [L]
   RewriteRule ^api/v1\.0/comments/counts$ api/v1.0/comments/counts.php [L]
   RewriteRule ^api/v1\.0/comments/sheet$ api/v1.0/comments/sheet.php [L]

@@ -1,14 +1,23 @@
 <script setup>
-import { ref, computed } from 'vue';
+import { shallowRef, computed, watch } from 'vue';
 import { useRoute } from 'vue-router';
-import articlesData from '../data/articles.json';
+import { articlesData, articleLoaders } from 'virtual:jyutdict-articles';
 
 const route = useRoute();
 const currentArticleId = computed(() => route.params.id || articlesData[0].id);
 
-const currentArticle = computed(() => {
-    return articlesData.find(a => a.id === currentArticleId.value) || articlesData[0];
-});
+const currentArticle = shallowRef(null);
+watch(currentArticleId, async (id, _, onCleanup) => {
+    let active = true;
+    onCleanup(() => { active = false; });
+    const articleId = articlesData.find(article => article.id === id)?.id ?? articlesData[0].id;
+    try {
+        const article = await articleLoaders[articleId]();
+        if (active) currentArticle.value = article.default;
+    } catch (error) {
+        if (active) console.error('Failed to load article', error);
+    }
+}, { immediate: true });
 </script>
 
 <template>

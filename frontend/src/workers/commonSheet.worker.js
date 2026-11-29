@@ -1,6 +1,5 @@
 import * as XLSX from 'xlsx'
 import { columnSpecToIndexes, convertGrid } from '@/utils/commonConverter.js'
-import { buildPhonologyPayload } from '@/utils/phonologyBuilder.js'
 
 const postProgress = (requestId, phase, percent, message) => {
     self.postMessage({ type: 'progress', requestId, phase, percent, message })
@@ -142,17 +141,6 @@ self.onmessage = event => {
                     sheetNames: workbook.sheetNames,
                 },
             })
-            return
-        }
-        if (type === 'build-phonology') {
-            postProgress(requestId, 'phonology', 10, '正在配對中古音地位')
-            const payload = buildPhonologyPayload(
-                event.data.entries,
-                event.data.middleChinese,
-                event.data.area
-            )
-            postProgress(requestId, 'phonology', 100, '四張音系表已生成')
-            self.postMessage({ type: 'result', requestId, result: payload })
             return
         }
         throw new Error('未知的背景工作')

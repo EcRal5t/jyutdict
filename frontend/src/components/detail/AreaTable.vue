@@ -1,9 +1,10 @@
 <script setup>
-import { computed, onBeforeUnmount, reactive, ref } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, reactive, ref } from 'vue';
 import { Jyutping } from '@/utils/jyutping.js';
 import articlesApi from '@/api/articles.js';
-import LocationArticleModal from '@/components/LocationArticleModal.vue';
 import { parseAreaColors } from '@/utils/areaColor.js';
+
+const LocationArticleModal = defineAsyncComponent(() => import('@/components/LocationArticleModal.vue'));
 
 const props = defineProps({
   data: {

@@ -37,7 +37,7 @@ $targets = array_map('trim', explode(',', $targetsStr));
 $targets = array_filter($targets, fn($t) => $t !== '');
 
 if (empty($targets)) {
-    outputJson(['counts' => []]);
+    outputPublicJson(['counts' => []], 200, 0);
 }
 
 // 限制一次最多查询 200 个
@@ -69,7 +69,7 @@ try {
         $counts[$t] = isset($results[$t]) ? (int)$results[$t] : 0;
     }
 
-    outputJson(['counts' => $counts]);
+    outputPublicJson(['counts' => $counts], 200, 0);
 
 } catch (PDOException $e) {
     outputJson(['error' => 'Database error'], 500);

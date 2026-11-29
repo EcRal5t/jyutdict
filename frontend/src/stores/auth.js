@@ -8,6 +8,7 @@ export const useAuthStore = defineStore('auth', () => {
     const csrfToken = ref('');
     const isLoading = ref(true);      // 初始載入狀態
     const isInitialized = ref(false); // 是否已完成初始化檢查
+    let initRequest;
 
     // ========== Getters ==========
     const isLoggedIn = computed(() => !!user.value);
@@ -29,22 +30,23 @@ export const useAuthStore = defineStore('auth', () => {
      * 初始化：檢查登入狀態
      * 在 App.vue 的 onMounted 中調用
      */
-    async function init() {
+    function init() {
         if (isInitialized.value) return;
         isLoading.value = true;
-        try {
-            const res = await authApi.getMe();
+        initRequest ||= authApi.getMe().then((res) => {
             if (res.data.user) {
                 user.value = res.data.user;
                 csrfToken.value = res.data.csrf_token || '';
             }
-        } catch (e) {
+        }).catch((e) => {
             console.error('Auth init failed:', e);
             user.value = null;
-        } finally {
+        }).finally(() => {
             isLoading.value = false;
             isInitialized.value = true;
-        }
+            initRequest = null;
+        });
+        return initRequest;
     }
 
     /**

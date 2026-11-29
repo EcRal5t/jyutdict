@@ -1,10 +1,9 @@
 let requestSequence = 0
 
 export function runCommonWorker(type, data, { transfer = [], onProgress = null } = {}) {
-    const worker = new Worker(
-        new URL('../workers/commonSheet.worker.js', import.meta.url),
-        { type: 'module' }
-    )
+    const worker = type === 'build-phonology'
+        ? new Worker(new URL('../workers/phonology.worker.js', import.meta.url), { type: 'module' })
+        : new Worker(new URL('../workers/commonSheet.worker.js', import.meta.url), { type: 'module' })
     const requestId = `${Date.now()}-${++requestSequence}`
     return new Promise((resolve, reject) => {
         worker.onmessage = event => {

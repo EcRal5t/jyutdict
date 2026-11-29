@@ -1,7 +1,8 @@
 <script setup>
-import { ref, reactive, computed, onMounted, watch } from 'vue';
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import axios from 'axios';
+import DetailApi from '@/api/detail.js';
 import { parsePronunciationQuery } from '@/utils/pronunciationQuery.js';
 import AreaColorBadge from '@/components/common/AreaColorBadge.vue';
 import { getPrimaryAreaColor } from '@/utils/areaColor.js';
@@ -36,9 +37,7 @@ const STORAGE_KEY = 'jyutdict_selected_locations';
 const loadLocations = async () => {
     loadingLocations.value = true;
     try {
-        const response = await axios.get('/api/v1.0/detail', {
-            params: { chara: '' }
-        });
+        const response = await DetailApi.getLocationList();
         if (response.data && Array.isArray(response.data)) {
             locations.value = response.data;
             // 從 localStorage 恢復選擇，否則默認全選
@@ -128,6 +127,7 @@ const analyzeInput = () => {
 const results = ref(null);
 const loading = ref(false);
 const resultsVersion = ref(0);
+let searchController;
 
 const submitSearch = async () => {
     if (inputDisabled.value) return;
@@ -135,6 +135,9 @@ const submitSearch = async () => {
 };
 
 const fetchResults = async () => {
+    searchController?.abort();
+    const controller = new AbortController();
+    searchController = controller;
     loading.value = true;
     try {
         const params = new URLSearchParams();
@@ -165,13 +168,14 @@ const fetchResults = async () => {
             wanshyuSelected.forEach(w => params.append('wanshyu[]', w));
         }
 
-        const response = await axios.get('/api/v1.0/detail', { params });
+        const response = await axios.get('/api/v1.0/detail', { params, signal: controller.signal });
+        if (controller.signal.aborted) return;
         results.value = response.data;
         resultsVersion.value++;
     } catch (e) {
-        console.error('API 错误:', e);
+        if (!controller.signal.aborted) console.error('API 错误:', e);
     } finally {
-        loading.value = false;
+        if (searchController === controller) loading.value = false;
     }
 };
 
@@ -220,6 +224,7 @@ onMounted(async () => {
         await submitSearch();
     }
 });
+onBeforeUnmount(() => searchController?.abort());
 </script>
 
 <template>

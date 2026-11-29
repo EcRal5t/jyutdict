@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { marked } from 'marked'
+import { withAboutImageSources } from '../src/utils/aboutImages.js'
 
 const source = fileURLToPath(new URL('../src/data/', import.meta.url))
 const readJson = async name => JSON.parse(await readFile(`${source}/${name}`, 'utf8'))
@@ -13,7 +14,7 @@ export async function createAboutManifest() {
   })))
 }
 
-export async function createSeoManifest() {
+export async function createSeoManifest(articles = null) {
   const config = await readJson('seo.json')
   const pages = {}
   for (const [path, page] of Object.entries(config.pages)) {
@@ -22,12 +23,12 @@ export async function createSeoManifest() {
   }
   for (const page of await readJson('about_pages.json')) {
     const markdown = await readFile(`${source}/markdown/${page.file}`, 'utf8')
-    const html = marked(markdown).replace(/(src=["']|href=["'])(?:\.\/)?img\//g, '$1/img/')
+    const html = withAboutImageSources(marked(markdown).replace(/(src=["']|href=["'])(?:\.\/)?img\//g, '$1/img/'))
     const path = `/about/${page.id}`
     pages[path] = { title: `${page.title}｜${config.name}`, description: text(html).slice(0, 150), canonical: path, html: `<h1>${escape(page.title)}</h1>${html}` }
   }
   pages['/about'] = { ...pages['/about/intro'] }
-  const articles = await readJson('articles.json')
+  articles ??= await readJson('articles.json')
   for (const article of articles) {
     const path = `/articles/${article.id}`
     const blocks = article.blocks.map(block => {
@@ -47,19 +48,44 @@ export async function createSeoManifest() {
 
 export default function seoBuild() {
   let manifest
-  const load = async () => manifest ||= await createSeoManifest()
+  let articlesRequest
+  const loadArticles = () => articlesRequest ||= readJson('articles.json')
+  const load = async () => manifest ||= await createSeoManifest(await loadArticles())
+  const articleIndex = 'virtual:jyutdict-articles'
+  const articleModule = 'virtual:jyutdict-article:'
   return {
     name: 'jyutdict-seo',
-    resolveId(id) { if (id === 'virtual:jyutdict-seo') return '\0jyutdict-seo' },
+    resolveId(id) {
+      if (id === 'virtual:jyutdict-seo') return '\0jyutdict-seo'
+      if (id === articleIndex || id.startsWith(articleModule)) return `\0${id}`
+    },
     async load(id) {
+      if (id === `\0${articleIndex}`) {
+        const articles = await loadArticles()
+        const list = articles.map(({ id, title }) => ({ id, title }))
+        const loaders = list.map(({ id }) => `${JSON.stringify(id)}: () => import(${JSON.stringify(articleModule + id)})`)
+        return `export const articlesData = ${JSON.stringify(list)}; export const articleLoaders = {${loaders.join(',')}};`
+      }
+      if (id.startsWith(`\0${articleModule}`)) {
+        const article = (await loadArticles()).find(item => item.id === id.slice(articleModule.length + 1))
+        if (article) return `export default ${JSON.stringify(article)}`
+      }
       if (id !== '\0jyutdict-seo') return
       const data = await load()
       // Keep article bodies out of the initial JavaScript bundle.
       const pages = Object.fromEntries(Object.entries(data.pages).map(([path, { html, text, ...meta }]) => [path, meta]))
       return `export default ${JSON.stringify({ ...data, pages })}`
     },
-    async generateBundle() {
-      this.emitFile({ type: 'asset', fileName: 'data/seo-pages.json', source: JSON.stringify(await load()) })
+    async generateBundle(_, bundle) {
+      const articles = await loadArticles()
+      const prefix = `\0${articleModule}`
+      const articlePreloads = {}
+      for (const file of Object.values(bundle)) {
+        if (file.type !== 'chunk' || !file.facadeModuleId?.startsWith(prefix)) continue
+        articlePreloads[`/articles/${file.facadeModuleId.slice(prefix.length)}`] = `/${file.fileName}`
+      }
+      articlePreloads['/articles'] = articlePreloads[`/articles/${articles[0].id}`]
+      this.emitFile({ type: 'asset', fileName: 'data/seo-pages.json', source: JSON.stringify({ ...await load(), articlePreloads }) })
       this.emitFile({ type: 'asset', fileName: 'data/about-pages.json', source: JSON.stringify(await createAboutManifest()) })
     }
   }

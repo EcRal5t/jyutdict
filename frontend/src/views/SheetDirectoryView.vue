@@ -8,14 +8,20 @@ const route = useRoute()
 const directory = ref(null)
 const error = ref('')
 let sequence = 0
+const initialDirectory = document.getElementById('jyutdict-sheet-directory')
 watch(() => route.fullPath, async () => {
   const value = route.params.page
   const request = ++sequence; const path = route.path
   directory.value = null; error.value = ''
   try {
-    const response = await sheetApi.getEntries(value || 1)
+    let initial = null
+    if (initialDirectory?.isConnected) {
+      initialDirectory.remove()
+      try { initial = JSON.parse(initialDirectory.textContent) } catch { /* Fetch the regular API. */ }
+    }
+    const data = initial?.page === Number(value || 1) ? initial : (await sheetApi.getEntries(value || 1)).data
     if (request !== sequence) return
-    directory.value = response.data
+    directory.value = data
     const contentKeys = Object.keys(route.query).filter(k => !k.startsWith('utm_') && !['gclid', 'fbclid'].includes(k))
     updateCurrentSeo({ noindex: contentKeys.length > 0 }, path)
   } catch {

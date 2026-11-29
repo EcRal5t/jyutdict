@@ -63,7 +63,7 @@ export default {
             return Promise.resolve({ data: { counts: {} } });
         }
         return apiClient.get('/counts', {
-            params: { type, targets: targets.join(',') }
+            params: { type, targets: [...new Set(targets)].sort().join(',') }
         });
     },
 };

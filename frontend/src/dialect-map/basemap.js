@@ -26,6 +26,22 @@ export const BASEMAP_STYLES = [
     { cls: 'coast', name: '海岸線', color: '#22384f', width: 7, min: 0.9, maxZ: 5 },
 ];
 
+async function loadBasemapBuffer() {
+    if (import.meta.env.PROD && typeof DecompressionStream === 'function') {
+        try {
+            const response = await fetch(`${DATA_BASE}/basemap-gzip.v1.bin`);
+            if (response.ok && response.body) {
+                return await new Response(response.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+            }
+        } catch {
+            // A browser or deployment without the gzip asset can still use the raw basemap.
+        }
+    }
+    const response = await fetch(`${DATA_BASE}/basemap.bin`);
+    if (!response.ok) throw new Error('底圖資料載入失敗');
+    return response.arrayBuffer();
+}
+
 export class Basemap {
     constructor({ onReady } = {}) {
         this.onReady = onReady;
@@ -43,10 +59,7 @@ export class Basemap {
                     if (!r.ok) throw new Error('底圖索引載入失敗');
                     return r.json();
                 }),
-                fetch(`${DATA_BASE}/basemap.bin`).then((r) => {
-                    if (!r.ok) throw new Error('底圖資料載入失敗');
-                    return r.arrayBuffer();
-                }),
+                loadBasemapBuffer(),
             ]).then(([meta, buf]) => {
                 this.classes = new Map(meta.classes.map((c) => [c.name, decodeClass(buf, c)]));
                 this.ready = true;

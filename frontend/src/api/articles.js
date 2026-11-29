@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { reactive } from 'vue';
 import { useAuthStore } from '@/stores/auth.js';
 
 const apiClient = axios.create({
@@ -23,7 +24,7 @@ apiClient.interceptors.request.use((config) => {
 
 // 模块级缓存：任意来源名 -> 抽象地点名（整个 session 复用）。
 let articleLocationMapCache = new Map();
-let articleAvailableNames = new Set();
+const articleAvailableNames = reactive(new Set());
 let articleListCache = null;
 let articleLocationSetPromise = null;
 const articleExistsCache = new Map();
@@ -144,8 +145,8 @@ export default {
         return res;
     },
     // 【新增】获取缓存的地点 Set（同步方法，用于已加载后的场景）
-    getArticleLocationSet() {
-        return new Set(articleAvailableNames);
+    hasArticleLocation(locationName) {
+        return articleAvailableNames.has(locationName);
     },
     getResolvedLocationName(locationName) {
         return articleLocationMapCache.get(locationName) || locationName;
@@ -154,7 +155,7 @@ export default {
     clearArticleLocationCache() {
         articleListCache = null;
         articleLocationMapCache = new Map();
-        articleAvailableNames = new Set();
+        articleAvailableNames.clear();
         articleExistsCache.clear();
         articleExistsPromises.clear();
     },

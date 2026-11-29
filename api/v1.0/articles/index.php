@@ -103,6 +103,7 @@ if ($method === 'GET') {
                 $art['aliases'] = $aliasesByCanonical[$art['location_name']] ?? [];
             }
 
+            if ($search === '') outputPublicJson(['articles' => $articles], 200, 0);
             outputJson(['articles' => $articles]);
         } catch (PDOException $e) {
             outputJson(['error' => 'Database error'], 500);

@@ -7,13 +7,13 @@ import AncientTable from '@/components/detail/AncientTable.vue';
 import AreaTable from '@/components/detail/AreaTable.vue';
 import DetailMap from '@/components/detail/DetailMap.vue';
 import RelativeLinks from '@/components/detail/RelativeLinks.vue';
-import CommentSidebar from '@/components/CommentSidebar.vue';
 import AreaColorBadge from '@/components/common/AreaColorBadge.vue';
 import { parseAreaColors } from '@/utils/areaColor.js';
 import { updateCurrentSeo } from '@/utils/seo.js';
 import LoadingBlocks from '@/components/common/LoadingBlocks.vue';
 
 const DetailMapModal = defineAsyncComponent(() => import('@/components/detail/map/DetailMapModal.vue'));
+const CommentSidebar = defineAsyncComponent(() => import('@/components/CommentSidebar.vue'));
 const mapEntry = ref(null);
 const mapOpen = ref(false);
 
@@ -88,12 +88,12 @@ const performSearch = async () => {
 const headerData = ref({});
 const headerList = ref([]);
 const isHeaderLoaded = ref(false);
-let headersRequest;
 let queryVersion = 0;
+let queryController;
 
 const loadHeaders = () => {
     if (isHeaderLoaded.value) return;
-    headersRequest ||= DetailApi.getLocationList().then((res) => {
+    return DetailApi.getLocationList().then((res) => {
         if (res.data && Array.isArray(res.data)) {
             const map = {};
             res.data.forEach(item => {
@@ -105,13 +105,12 @@ const loadHeaders = () => {
         }
     }).catch((e) => {
         console.error("Failed to load headers", e);
-    }).finally(() => { headersRequest = null; });
-    return headersRequest;
+    });
 };
 
-const loadData = async (queryChara, areaIds, version) => {
+const loadData = async (queryChara, areaIds, version, headers, signal) => {
     try {
-        const res = await DetailApi.getCharacterDetail(queryChara, areaIds);
+        const [res] = await Promise.all([DetailApi.getCharacterDetail(queryChara, areaIds, signal), headers]);
         if (version !== queryVersion) return;
         if (res.data && Array.isArray(res.data)) {
             // Process data to enrich Location IDs with Names
@@ -290,19 +289,24 @@ watch(resultData, (results) => {
 
 watch([() => route.query.chara, () => route.query.areas, () => route.query.area], async ([rawChara]) => {
     const version = ++queryVersion;
+    queryController?.abort();
+    queryController = new AbortController();
     const query = Array.isArray(rawChara) ? rawChara[0] : rawChara;
     inputChara.value = query ?? '';
     isLoading.value = !!query;
     error.value = null;
     resultData.value = null;
-    await loadHeaders();
+    const headers = loadHeaders();
+    // Selected IDs are checked against the published directory before scoped searches.
+    if (!query || route.query.areas || route.query.area) await headers;
     if (version !== queryVersion) return;
     syncAreaFromRoute();
-    if (query) await loadData(query, selectedAreaIds.value, version);
+    if (query) await loadData(query, selectedAreaIds.value, version, headers, queryController.signal);
 }, { immediate: true });
 
 onBeforeUnmount(() => {
     queryVersion++;
+    queryController?.abort();
     observer?.disconnect();
 });
 
@@ -535,6 +539,7 @@ onBeforeUnmount(() => {
 
         <!-- 評論側邊欄 -->
         <CommentSidebar
+            v-if="commentTarget"
             type="char"
             :target="commentTarget"
             :visible="commentSidebarVisible"

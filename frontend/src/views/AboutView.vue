@@ -3,6 +3,7 @@ import { ref, computed, watchEffect, nextTick } from 'vue';
 import { useRoute } from 'vue-router';
 import aboutPagesData from '../data/about_pages.json';
 import { marked } from 'marked';
+import { withAboutImageSources } from '@/utils/aboutImages.js';
 
 const route = useRoute();
 const currentIdentifier = computed(() => route.params.id || aboutPagesData[0].id);
@@ -37,7 +38,7 @@ watchEffect(async () => {
             // Fix image paths: ./img/ or img/ -> /img/
             // The php version had ./img/, Vue public folder is at root so /img/ is correct.
             const contentWithFixedPaths = rawContent.replace(/(src=["']|\]\()(?:\.\/)?img\//g, '$1/img/');
-            markdownContent.value = marked(contentWithFixedPaths);
+            markdownContent.value = withAboutImageSources(marked(contentWithFixedPaths));
         } else {
             error.value = 'Article not found';
         }

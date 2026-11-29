@@ -1,9 +1,10 @@
 <script setup>
-import { computed, ref } from 'vue';
+import { computed, defineAsyncComponent, ref } from 'vue';
 import { darkenColor, formatCharacter, formatUnicode, formatPronunciation, formatMeanings } from '@/utils/formatters.js';
 import articlesApi from '@/api/articles.js';
-import LocationArticleModal from '@/components/LocationArticleModal.vue';
 import { isDarkTheme } from '@/utils/theme.js';
+
+const LocationArticleModal = defineAsyncComponent(() => import('@/components/LocationArticleModal.vue'));
 
 const props = defineProps({
   rowData: {
@@ -207,11 +208,11 @@ const modalLocationName = ref('')
 const showModal = ref(false)
 
 const hasArticle = (label) => {
-    return articlesApi.getArticleLocationSet().has(label)
+    return articlesApi.hasArticleLocation(label)
 }
 
 const openArticleModal = (label, event) => {
-    if (!articlesApi.getArticleLocationSet().has(label)) return
+    if (!articlesApi.hasArticleLocation(label)) return
     event.stopPropagation() // 阻止冒泡到备注 toggle
     modalLocationName.value = label
     showModal.value = true

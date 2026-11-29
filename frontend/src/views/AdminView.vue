@@ -1,15 +1,15 @@
 <script setup>
-import { computed, reactive, ref, onMounted, watch } from 'vue'
+import { computed, defineAsyncComponent, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '@/stores/auth.js'
 import adminApi from '@/api/admin.js'
-import AdminLocations from '@/components/admin/AdminLocations.vue'
-import AdminLocationAliases from '@/components/admin/AdminLocationAliases.vue'
-import AdminMaintenance from '@/components/admin/AdminMaintenance.vue'
-import AdminAudit from '@/components/admin/AdminAudit.vue'
-import AdminCommonImport from '@/components/admin/AdminCommonImport.vue'
-import AdminCommonRules from '@/components/admin/AdminCommonRules.vue'
-import AdminPhonology from '@/components/admin/AdminPhonology.vue'
+const AdminLocations = defineAsyncComponent(() => import('@/components/admin/AdminLocations.vue'))
+const AdminLocationAliases = defineAsyncComponent(() => import('@/components/admin/AdminLocationAliases.vue'))
+const AdminMaintenance = defineAsyncComponent(() => import('@/components/admin/AdminMaintenance.vue'))
+const AdminAudit = defineAsyncComponent(() => import('@/components/admin/AdminAudit.vue'))
+const AdminCommonImport = defineAsyncComponent(() => import('@/components/admin/AdminCommonImport.vue'))
+const AdminCommonRules = defineAsyncComponent(() => import('@/components/admin/AdminCommonRules.vue'))
+const AdminPhonology = defineAsyncComponent(() => import('@/components/admin/AdminPhonology.vue'))
 
 const authStore = useAuthStore()
 const route = useRoute()
@@ -36,10 +36,8 @@ const visitedTabs = reactive(new Set([activeTab.value]))
 
 const activateTab = (tab) => {
     tab = normalizeTab(tab)
-    const firstVisit = !visitedTabs.has(tab)
     visitedTabs.add(tab)
     activeTab.value = tab
-    if (tab === 'editors' && firstVisit) searchEditors()
 }
 
 const selectTab = (tab) => {
@@ -151,13 +149,16 @@ const locationSourceTypes = (location) => {
     return [...new Set(labels)].join('/')
 }
 
-onMounted(() => {
-    if (authStore.isAdmin) {
-        loadUsers()
+const requestedTabs = new Set()
+watch(activeTab, (tab) => {
+    if (!authStore.isAdmin || requestedTabs.has(tab)) return
+    requestedTabs.add(tab)
+    if (tab === 'users') loadUsers()
+    if (tab === 'editors') {
         loadLocations()
-        if (activeTab.value === 'editors') searchEditors()
+        searchEditors()
     }
-})
+}, { immediate: true })
 
 watch(() => route.query.tab, tab => {
     const normalized = normalizeTab(tab)

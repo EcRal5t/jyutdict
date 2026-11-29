@@ -25,6 +25,18 @@ $since = max(0, (int)($_GET['since'] ?? 0));
 dialectMapBeginSnapshot($dbh);
 $lockSnapshot = dialectMapLockSnapshot($dbh);
 $seq = dialectMapClock($dbh, 'changes');
+$published = dialectMapGetMeta($dbh, 'composite');
+$composite = $published ? [
+    'seq' => (int)$published['seq'],
+    'updated_at' => $published['updated_at'],
+    'by' => $published['by'] ?? null,
+] : null;
+
+// Locks can expire and the public composite can be published without a content change.
+if ($since > 0 && $since === $seq && ($_GET['compact'] ?? '') === '1') {
+    $dbh->commit();
+    outputJson(['seq' => $seq, ...$lockSnapshot, 'composite' => $composite]);
+}
 
 $stmt = $dbh->prepare('SELECT * FROM `dialect_map_layers` WHERE `changed_seq` > ? AND (`deleted_at` IS NULL OR ? > 0)');
 $stmt->execute([$since, $since]);
@@ -83,7 +95,6 @@ $notes = array_map('dialectMapNoteOut', $stmt->fetchAll(PDO::FETCH_ASSOC));
 
 $labelStyles = dialectMapLabelStyles($dbh);
 
-$composite = dialectMapGetMeta($dbh, 'composite');
 $contentSeq = dialectMapContentSeq($dbh);
 
 $dbh->commit();
@@ -112,9 +123,5 @@ outputJson([
     'notes' => $notes,
     'label_styles' => $since === 0 || $labelStyles['seq'] > $since ? $labelStyles['classes'] : null,
     'label_styles_seq' => $labelStyles['seq'],
-    'composite' => $composite ? [
-        'seq' => (int)$composite['seq'],
-        'updated_at' => $composite['updated_at'],
-        'by' => $composite['by'] ?? null,
-    ] : null,
+    'composite' => $composite,
 ]);

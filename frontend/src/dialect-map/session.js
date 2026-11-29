@@ -127,7 +127,7 @@ export class Session {
 
     async readState() {
         try {
-            const data = await api.state(this.state.seq);
+            const data = await api.state(this.state.seq, true);
             if (this.stopped) return false;
             this.apply(data);
             this.state.offline = false;

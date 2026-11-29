@@ -36,8 +36,8 @@ export function tileUrl(hash) {
 export const compositeUrl = `${BASE}/composite`;
 
 export default {
-    state(since = 0) {
-        return client.get('/state', { params: { since } }).then((r) => r.data);
+    state(since = 0, compact = false) {
+        return client.get('/state', { params: { since, ...(compact ? { compact: 1 } : {}) } }).then((r) => r.data);
     },
     lock(action, sessionKey, layerId = null, active = false) {
         return client.post('/lock', { action, session_key: sessionKey, layer_id: layerId, active }).then((r) => r.data);

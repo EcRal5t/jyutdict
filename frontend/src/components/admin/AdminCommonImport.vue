@@ -429,6 +429,11 @@ async function uploadChunkWithRetry(job, chunk) {
                     percent: progress.value.percent,
                     message: `第 ${chunk.number + 1} 分塊上傳失敗，正在第 ${attempt + 1} 次重試`,
                 }
+                const retryAfter = caught.response?.headers?.['retry-after'];
+                const seconds = Number(retryAfter);
+                const requestedDelay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
+                const delay = Math.min(30_000, Math.max(400 * (2 ** (attempt - 1)), requestedDelay || 0));
+                await new Promise(resolve => setTimeout(resolve, delay));
             }
         }
     }
@@ -470,8 +475,11 @@ async function publishWorkbook() {
             skipped_row_count: parsed.value.stats.skipped_row_count,
             content_hash: transfer.value.contentHash,
         })
-        const receivedResponse = await adminApi.getCommonImport({ job: jobId.value })
-        const received = new Set(receivedResponse.data.chunks.map(chunk => chunk.chunk_no))
+        const received = new Set()
+        if (createResponse.data.resumed !== false) {
+            const receivedResponse = await adminApi.getCommonImport({ job: jobId.value })
+            receivedResponse.data.chunks.forEach(chunk => received.add(chunk.chunk_no))
+        }
         for (const chunk of transfer.value.chunks) {
             if (received.has(chunk.number)) continue
             progress.value = {
@@ -487,9 +495,18 @@ async function publishWorkbook() {
         success.value = `已發佈 r${publication.release_no || ''}：${publication.entry_count} 行、${publication.character_count} 字。`
         if (rebuildAfterPublish.value || forcePhonologyRebuild.value) {
             progress.value = { percent: 90, message: '正在重建音系表' }
+            const source = publication.content_hash === transfer.value.contentHash &&
+                publication.entry_count === parsed.value.rows.length && typeof publication.location_name === 'string'
+                ? {
+                    area: { id: publication.area_id, current_release_id: publication.release_id, name: publication.location_name },
+                    entries: [...parsed.value.rows]
+                        .sort((a, b) => a.display_order - b.display_order || a.row_no - b.row_no)
+                        .map(({ chara, initial, nuclei, coda, tone, note }) => ({ chara, initial, nuclei, coda, tone, note })),
+                }
+                : null
             await rebuildLocationPhonology(publication.area_id, value => {
                 progress.value = { percent: 90, message: value.message }
-            }, jobId.value)
+            }, jobId.value, source)
             success.value += ' 音系四表亦已重建。'
         }
         progress.value = { percent: 100, message: '全部完成' }

@@ -63,7 +63,7 @@ watch(() => props.visible, (newVal) => {
     if (newVal && props.target) {
         loadComments()
     }
-})
+}, { immediate: true })
 
 // ===== 發表 =====
 const submitComment = async () => {
