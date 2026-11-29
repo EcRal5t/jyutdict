@@ -81,17 +81,17 @@ export class TileStore {
         return true;
     }
 
-    dropLayer(l) {
+    dropLayer(l, keepDirty = false) {
         for (const key of [...this.manifest.keys()]) {
             if (key.startsWith(`${l}:`)) this.manifest.delete(key);
         }
-        this.dropLocal(l);
+        this.dropLocal(l, null, keepDirty);
     }
 
-    dropLocal(l, plane = null) {
+    dropLocal(l, plane = null, keepDirty = false) {
         const prefix = plane === null ? `${l}:` : `${l}:${plane}:`;
-        for (const key of [...this.editable.keys()]) {
-            if (key.startsWith(prefix)) this.editable.delete(key);
+        for (const [key, entry] of this.editable) {
+            if (key.startsWith(prefix) && (!keepDirty || !entry.dirty)) this.editable.delete(key);
         }
         for (const key of [...this.derived.keys()]) {
             if (key.startsWith(prefix)) this.derived.delete(key);
@@ -243,7 +243,8 @@ export class TileStore {
             ctx.fillStyle = '#fff';
             ctx.fillRect(0, 0, TILE, TILE);
         }
-        const ed = { l, p, x, y, canvas, ctx, base: hash || '', dirty: false, version: 0, uploading: false };
+        const ed = { l, p, x, y, canvas, ctx, base: hash || '', dirty: false, version: 0, uploading: false,
+            maskDefault: p === 1 ? Number(this.getLayer(l)?.mask_default) : null };
         this.editable.set(`${l}:${p}:${x}:${y}`, ed);
         return ed;
     }

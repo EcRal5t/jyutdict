@@ -152,7 +152,7 @@ watch(tree, (t) => {
 const activeLayer = computed(() => (activeId.value ? state.layers[activeId.value] : null));
 const leaving = ref(false);
 const mayEditLayer = (id) => !leaving.value && state.held.includes(id) &&
-    !state.releasing.includes(id) && !state.recoverLayers.includes(id);
+    !state.releasing.includes(id) && !state.recoverLayers.includes(id) && !state.conflicts[id];
 const activeHeld = computed(() => activeLayer.value && mayEditLayer(activeLayer.value.id));
 const targetPlane = computed(() => (activeLayer.value?.has_mask && (editMask.value || activeLayer.value.kind === 'group') ? 1 : 0));
 
@@ -325,17 +325,20 @@ function makeHost() {
             const s = engine.value?.selectedLabels;
             labelSelection.value = s ? { layerId: s.layerId, ids: [...s.ids] } : null;
         },
-        onLabelsMoved: (layer, items) => {
-            const after = cloneLabels(layer.content);
-            const before = cloneLabels(after);
-            for (const it of items) {
-                const b = before.find((l) => l.id === it.id);
-                if (!b) continue;
-                b.x = it.x;
-                b.y = it.y;
-                if (it.path) b.path = it.path;
+        onLabelsMoved: (layerId, items, positions) => {
+            const layer = state.layers[layerId];
+            if (!layer || !mayEditLayer(layerId)) return;
+            const before = cloneLabels(layer.content);
+            const byId = new Map(before.map((label) => [label.id, label]));
+            if (items.some(({ id, x, y, path }) => {
+                const label = byId.get(id);
+                return !label || label.x !== x || label.y !== y || JSON.stringify(label.path) !== JSON.stringify(path);
+            })) {
+                flash('標籤位置已更新，請重新拖動');
+                return;
             }
-            commitLabels(layer.id, before, after);
+            const after = before.map((label) => positions.has(label.id) ? { ...label, ...positions.get(label.id) } : label);
+            commitLabels(layerId, before, after);
             const d = labelDialog.value;
             if (d && d.layerId === layer.id) {
                 const cur = after.find((l) => l.id === d.id);
@@ -504,7 +507,10 @@ async function call(fn, ok) {
         if (code === 'LOCK_REQUIRED') flash('請先「開始編輯」鎖定該圖層');
         else if (code === 'LOCKED') flash('圖層正被他人編輯');
         else if (code === 'STALE_NOTE') {
-            flash('這條資料剛被他人修改，已重新載入，請再改一次');
+            flash('資料已更新，本地輸入仍保留。請核對後再修改。');
+            await session.poll(true);
+        } else if (code === 'STALE_COMMENT') {
+            flash('評論已在另一個會話修改，本地輸入仍保留。');
             await session.poll(true);
         } else flash(errMessage(err));
         return null;
@@ -578,7 +584,7 @@ async function ensureHeld(layer) {
 }
 
 async function mergeDown(src, dst) {
-    if (!window.confirm(`把「${src.name}」（連同蒙版、不透明度、混合模式）畫進「${dst.name}」，然後刪除「${src.name}」？\n可在歷史中撤銷這兩步。`)) return;
+    if (!window.confirm(`把「${src.name}」（連同蒙版和不透明度）畫進「${dst.name}」，然後刪除「${src.name}」？\n可在歷史中撤銷這兩步。`)) return;
     if (!(await ensureHeld(src)) || !(await ensureHeld(dst))) {
         flash('需要同時鎖定兩個圖層');
         return;
@@ -621,15 +627,15 @@ async function closeGaps(layer, radius, gain) {
         flash('請先鎖定該圖層');
         return;
     }
-    busy.value = true;
-    try {
-        const n = await engine.value.closeGaps(target, Number(radius), Number(gain), (f) => flash(`閉合間隙 ${Math.round(f * 100)}%`, 60000));
-        flash(n ? `已處理 ${n} 個圖塊（可撤銷）` : '沒有需要閉合的間隙');
-    } catch (err) {
-        flash(`處理失敗：${err.message || err}`);
-    } finally {
-        busy.value = false;
+    const map = engine.value;
+    if (map.gesture || map.pendingEdits.size) {
+        flash('請待目前繪畫操作完成後再試');
+        return;
     }
+    await map.runBusy(async () => {
+        const n = await map.closeGaps(target, Number(radius), Number(gain), (f) => flash(`閉合間隙 ${Math.round(f * 100)}%`, 60000));
+        flash(n ? `已處理 ${n} 個圖塊（可撤銷）` : '沒有需要閉合的間隙');
+    });
 }
 
 function makeHostTarget(layer) {
@@ -664,6 +670,7 @@ function setLabels(layerId, list) {
     if (!layer) return;
     if (!state.labelDirty[layerId]) state.labelBase[layerId] = cloneLabels(layer.content);
     layer.content = list;
+    state.labelDraft[layerId] = list;
     state.labelDirty[layerId] = ++labelVersion;
     session.touch();
     engine.value?.requestRender();
@@ -683,6 +690,7 @@ function saveLabelsNow(layerId) {
 
 async function saveLabelChanges(layerId) {
     while (state.labelDirty[layerId]) {
+        if (state.conflicts[layerId]) throw new Error(state.conflicts[layerId].message);
         const version = state.labelDirty[layerId];
         const layer = state.layers[layerId];
         if (!layer || !state.held.includes(layerId)) throw new Error('標籤尚未保存，請先取得編輯鎖');
@@ -690,15 +698,14 @@ async function saveLabelChanges(layerId) {
         try {
             res = await api.layers({
                 action: 'update', session_key: state.sessionKey, layer_id: layerId,
-                base_content: cloneLabels(state.labelBase[layerId]), props: { content: cloneLabels(layer.content) },
+                base_content: cloneLabels(state.labelBase[layerId]), props: { content: cloneLabels(state.labelDraft[layerId]) },
             });
         } catch (err) {
             if (err?.response?.data?.code === 'STALE_LABELS') {
-                state.saveError = '伺服器上的標籤已被他人修改，本地草稿仍保留。';
-                state.staleLayer = layerId;
+                session.markConflict(layerId, 'labels', '伺服器上的標籤已被他人修改，本地草稿仍保留。');
                 await session.poll(true);
-            } else if (!err?.response && !state.recoverLayers.includes(layerId)) {
-                state.recoverLayers.push(layerId);
+            } else if (!err?.response || err.response.status >= 500) {
+                session.keepDraft(layerId);
             }
             throw err;
         }
@@ -710,6 +717,7 @@ async function saveLabelChanges(layerId) {
                 current.changed_seq = res.layer.changed_seq;
             }
             delete state.labelDirty[layerId];
+            delete state.labelDraft[layerId];
             delete state.labelBase[layerId];
             delete state.labelRemote[layerId];
         }
@@ -970,21 +978,27 @@ function updateNoteGeometry(note, geometry) {
     return noteUpdate(note, { geometry: JSON.parse(JSON.stringify(geometry)) });
 }
 
-async function saveNote(fields) {
-    if (noteDraft.value) {
-        const res = await call(() => api.notes({ action: 'create', ...fields, geometry: JSON.parse(JSON.stringify(noteDraft.value.geometry)) }), '已建立資料');
-        if (res?.id) {
-            noteDraft.value = null;
-            selectedNoteId.value = res.id;
+async function saveNote(fields, baseFields, done) {
+    try {
+        if (noteDraft.value) {
+            const draft = noteDraft.value;
+            const res = await call(() => api.notes({ action: 'create', ...fields, geometry: JSON.parse(JSON.stringify(draft.geometry)) }), '已建立資料');
+            if (res?.id && noteDraft.value === draft) {
+                noteDraft.value = null;
+                selectedNoteId.value = res.id;
+            }
+        } else if (selectedNote.value) {
+            await noteUpdate(selectedNote.value, { ...fields, base_fields: baseFields }, '已保存');
         }
-    } else if (selectedNote.value) {
-        await noteUpdate(selectedNote.value, fields, '已保存');
+    } finally {
+        await nextTick();
+        done();
     }
 }
 
 async function deleteNote(note) {
     if (!window.confirm(`刪除資料「${note.title}」？`)) return;
-    const res = await call(() => api.notes({ action: 'delete', id: note.id }), '已刪除');
+    const res = await call(() => api.notes({ action: 'delete', id: note.id, version: note.version }), '已刪除');
     if (res) selectedNoteId.value = null;
 }
 
@@ -1058,12 +1072,14 @@ function newNote() {
 
 // ---- comments & history ---------------------------------------------------------
 
-async function commentAction(payload) {
+async function commentAction(payload, done) {
+    const draft = commentDraft.value;
     const res = await call(() => api.comments(payload));
-    if (res && payload.action === 'create') {
+    if (res && payload.action === 'create' && commentDraft.value === draft) {
         commentDraft.value = null;
         commentOpenId.value = res.id || null;
     }
+    done?.(!!res);
 }
 
 function locateComment(c) {
@@ -1144,8 +1160,11 @@ const lonLatText = computed(() => {
     return `${p[0].toFixed(4)}°E ${p[1].toFixed(4)}°N`;
 });
 
+const conflictId = computed(() => Number(Object.keys(state.conflicts)[0]));
+const draftConflict = computed(() => state.conflicts[conflictId.value]);
 const saveText = computed(() => {
     if (state.offline) return '離線，正在重試…';
+    if (draftConflict.value) return `「${draftConflict.value.name}」${draftConflict.value.message}`;
     if (state.saveError) return state.saveError;
     if (state.saving) return '保存中…';
     if (state.pending) return `${state.pending} 個圖塊待保存`;
@@ -1186,9 +1205,9 @@ const inputCls = 'border border-gray-300 dark:border-slate-600 bg-white dark:bg-
                 <span class="font-serif whitespace-nowrap hidden sm:inline">方言地圖（草稿）</span>
                 <span class="text-xs text-gray-500 truncate hidden md:inline">{{ targetText }}</span>
                 <span class="flex-1"></span>
-                <span class="text-xs whitespace-nowrap hidden sm:inline" :class="state.saveError ? 'text-accent font-bold' : 'text-gray-500'">{{ saveText }}</span>
-                <button v-if="state.saveError && state.staleLayer" type="button" class="text-xs px-2 py-0.5 border border-accent text-accent"
-                    @click="session.discardLocal(state.staleLayer)">放棄本地修改</button>
+                <span class="text-xs whitespace-nowrap hidden sm:inline" :class="state.saveError || draftConflict ? 'text-accent font-bold' : 'text-gray-500'">{{ saveText }}</span>
+                <button v-if="draftConflict" type="button" class="text-xs px-2 py-0.5 border border-accent text-accent"
+                    :title="draftConflict.name" @click="session.discardLocal(conflictId)">放棄本地修改</button>
                 <button type="button" class="text-xs px-2 py-1 border border-gray-400 whitespace-nowrap" :disabled="state.exporting"
                     :title="compositeText" @click="exportNow">
                     {{ exportProgress !== null ? `匯出 ${Math.round(exportProgress * 100)}%` : '更新公開圖' }}

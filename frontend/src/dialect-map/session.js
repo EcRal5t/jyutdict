@@ -134,8 +134,11 @@ export class Session {
             if (prev && prev.changed_seq > layer.changed_seq) continue;
             if (layer.deleted) {
                 if (prev) {
+                    if (store?.dirtyEntries(layer.id).length || s.labelDirty[layer.id]) {
+                        this.markConflict(layer.id, 'deleted', '圖層已被刪除，本地草稿仍保留。', prev.name);
+                    }
                     delete s.layers[layer.id];
-                    store?.dropLayer(layer.id);
+                    store?.dropLayer(layer.id, true);
                     this.engine?.forgetLayer(layer.id);
                     treeChanged = true;
                 }
@@ -144,11 +147,22 @@ export class Session {
             if (!prev || prev.parent_id !== layer.parent_id || prev.position !== layer.position || prev.kind !== layer.kind) {
                 treeChanged = true;
             }
-            if (prev && prev.has_mask && !layer.has_mask) store?.dropLocal(layer.id, 1);
+            const masks = store?.dirtyEntries(layer.id).filter((entry) => entry.p === 1) ?? [];
+            const maskCompatible = !masks.length || (layer.has_mask &&
+                masks.every((entry) => entry.maskDefault === Number(layer.mask_default)));
+            if (prev?.has_mask && !layer.has_mask) store?.dropLocal(layer.id, 1, true);
+            if (!maskCompatible) {
+                this.markConflict(layer.id, 'mask', '伺服器上的蒙版已變更，本地草稿仍保留。', layer.name);
+            } else if (['deleted', 'mask'].includes(s.conflicts[layer.id]?.kind)) {
+                delete s.conflicts[layer.id];
+                for (const entry of store?.dirtyEntries(layer.id) ?? []) {
+                    store.markDerivedDirty(entry.l, entry.p, entry.x, entry.y);
+                }
+            }
             // Keep local label edits that are not yet saved.
-            if (prev && prev.kind === 'labels' && s.labelDirty[layer.id]) {
+            if (layer.kind === 'labels' && s.labelDirty[layer.id]) {
                 s.labelRemote[layer.id] = layer.content;
-                layer.content = prev.content;
+                layer.content = s.labelDraft[layer.id];
             }
             if (!prev || COMPOSITE_PROPS.some((key) => prev[key] !== layer[key]) ||
                 JSON.stringify(prev.style) !== JSON.stringify(layer.style)) compositionChanged = true;
@@ -210,7 +224,7 @@ export class Session {
             ? `「${s.layers[layerId]?.name || layerId}」的編輯鎖已失去，未保存的修改已保留。`
             : `已退出「${s.layers[layerId]?.name || layerId}」的編輯。`;
         if (dirty) {
-            if (!s.recoverLayers.includes(layerId)) s.recoverLayers.push(layerId);
+            this.keepDraft(layerId);
             return;
         }
         this.engine?.store.dropLocal(layerId);
@@ -219,13 +233,23 @@ export class Session {
         this.engine?.invalidateAll();
     }
 
+    keepDraft(layerId) {
+        const layers = this.state.recoverLayers;
+        if (!layers.includes(layerId)) layers.push(layerId);
+    }
+
+    markConflict(layerId, kind, message, name = this.state.layers[layerId]?.name ?? layerId) {
+        this.state.conflicts[layerId] = { kind, message, name };
+        this.keepDraft(layerId);
+    }
+
     async recoverDrafts() {
         const s = this.state;
         if (this.recovering || this.stopped || s.offline) return;
         this.recovering = true;
         try {
             for (const id of [...s.recoverLayers]) {
-                if (!s.layers[id] || s.staleLayer === id || s.releasing.includes(id)) continue;
+                if (!s.layers[id] || s.conflicts[id] || s.releasing.includes(id)) continue;
                 if (!s.held.includes(id) && s.locks.some((lock) => lock.layer_id === id)) continue;
                 try {
                     if (!s.held.includes(id)) await this.acquire(id);
@@ -304,8 +328,9 @@ export class Session {
         await Promise.all(engine.pendingEdits || []);
         if (this.savePromise) await this.savePromise;
         while (engine.store.dirtyEntries(layerId).length) {
-            if (engine.store.dirtyEntries(layerId).some((e) => this.state.staleLayer === e.l)) {
-                throw new Error(this.state.saveError || '本地修改與伺服器版本衝突');
+            const blocked = engine.store.dirtyEntries(layerId).find((e) => this.state.conflicts[e.l]);
+            if (blocked) {
+                throw new Error(this.state.conflicts[blocked.l].message);
             }
             if (engine.store.dirtyEntries(layerId).some((e) => !this.state.held.includes(e.l))) {
                 throw new Error('仍有未保存的圖塊，請先取得編輯鎖');
@@ -319,7 +344,7 @@ export class Session {
         if (!this.engine || this.engine.pendingEdits?.size || (!force && this.engine.gesture)) return false;
         const s = this.state;
         const entries = this.engine.store.dirtyEntries(onlyLayer)
-            .filter((e) => s.held.includes(e.l) && s.staleLayer !== e.l);
+            .filter((e) => s.held.includes(e.l) && !s.conflicts[e.l]);
         s.pending = this.engine.store.dirtyEntries().length;
         if (!entries.length) return true;
         this.savePromise = this.saveEntries(entries);
@@ -343,15 +368,14 @@ export class Session {
                     await this.upload(group.slice(i, i + BATCH));
                 }
             }
-            if (!s.staleLayer) s.saveError = null;
+            s.saveError = null;
             s.lastSaved = Date.now();
             this.scheduleExport();
             return true;
         } catch (err) {
             const code = errCode(err);
             if (code === 'STALE_TILES') {
-                s.saveError = '伺服器上的圖塊已被他人修改，本地草稿仍保留。';
-                s.staleLayer = layerId;
+                this.markConflict(layerId, 'pixels', '伺服器上的圖塊已被他人修改，本地草稿仍保留。');
             } else if (code === 'LOCK_REQUIRED') {
                 s.saveError = '編輯鎖已失效，修改未能保存。';
             } else {
@@ -445,11 +469,12 @@ export class Session {
             s.layers[layerId].content = s.labelRemote[layerId] ?? s.labelBase[layerId];
         }
         delete s.labelDirty[layerId];
+        delete s.labelDraft[layerId];
         delete s.labelBase[layerId];
         delete s.labelRemote[layerId];
         s.recoverLayers = s.recoverLayers.filter((id) => id !== layerId);
-        this.state.saveError = null;
-        this.state.staleLayer = null;
+        delete s.conflicts[layerId];
+        s.saveError = null;
         this.engine.invalidateAll();
     }
 
@@ -506,9 +531,18 @@ let sealPromise = null;
 function loadSeal() {
     if (!sealPromise) {
         sealPromise = Promise.all([
-            fetch(`${DATA_BASE}/fixed.json`).then((r) => r.json()),
-            fetch(`${DATA_BASE}/seal.png`).then((r) => r.blob()).then((b) => createImageBitmap(b)),
-        ]);
+            fetch(`${DATA_BASE}/fixed.json`).then((r) => {
+                if (!r.ok) throw new Error('公開圖圖章設定載入失敗');
+                return r.json();
+            }),
+            fetch(`${DATA_BASE}/seal.png`).then((r) => {
+                if (!r.ok) throw new Error('公開圖圖章載入失敗');
+                return r.blob();
+            }),
+        ]).then(async ([fixed, seal]) => [fixed, await createImageBitmap(seal)]).catch((err) => {
+            sealPromise = null;
+            throw err;
+        });
     }
     return sealPromise;
 }
@@ -605,6 +639,7 @@ export function createState() {
         releasing: [],
         recoverLayers: [],
         labelBase: {},
+        labelDraft: {},
         labelRemote: {},
         comments: {},
         notes: {},
@@ -617,7 +652,7 @@ export function createState() {
         saving: false,
         pending: 0,
         saveError: null,
-        staleLayer: null,
+        conflicts: {},
         lastSaved: null,
         lastSync: null,
         offline: false,

@@ -3,7 +3,7 @@
  * Vue owns the reactive state; the engine reads it through `host` callbacks
  * and reports user intents (create label, open comment, …) back through them.
  */
-import { TILE, MAX_Z, MAX_PAINT_Z, SEL_Z, BACKGROUND, NOTE_KINDS, compositeOp } from './constants.js';
+import { TILE, MAX_Z, MAX_PAINT_Z, SEL_Z, BACKGROUND, NOTE_KINDS } from './constants.js';
 import { TileStore, makeCanvas } from './tileStore.js';
 import { Compositor } from './compositor.js';
 import { Basemap } from './basemap.js';
@@ -339,6 +339,14 @@ export class MapEngine {
 
     drawLabelLayers(ctx, sv) {
         const entries = collectLabels(this.host.getTree(), (l) => this.host.isVisible(l));
+        const drag = this.labelDrag;
+        if (drag?.positions) {
+            for (const entry of entries) {
+                if (entry.layer.id !== drag.layerId) continue;
+                const label = drag.positions.get(entry.label.id);
+                if (label) entry.label = { ...entry.label, ...label };
+            }
+        }
         const sel = this.selectedLabels
             ? new Set([...this.selectedLabels.ids].map((id) => `${this.selectedLabels.layerId}:${id}`))
             : null;
@@ -736,6 +744,11 @@ export class MapEngine {
         this.pointers.delete(e.pointerId);
         const g = this.gesture;
         if (!g) return;
+        if (e.type === 'pointercancel') {
+            this.cancelGesture();
+            this.requestRender();
+            return;
+        }
         if (g.kind === 'pinch') {
             if (this.pointers.size === 0) this.gesture = null;
             return;
@@ -897,12 +910,11 @@ export class MapEngine {
             const d = this.labelDrag;
             const dx = Math.round(x - d.startX);
             const dy = Math.round(y - d.startY);
-            for (const it of d.items) {
-                it.label.x = it.x + dx;
-                it.label.y = it.y + dy;
-                if (it.path) it.label.path = it.path.map(([px, py]) => [px + dx, py + dy]);
-            }
-            d.moved = d.moved || dx !== 0 || dy !== 0;
+            d.positions = dx || dy ? new Map(d.items.map((label) => [label.id, {
+                x: label.x + dx,
+                y: label.y + dy,
+                ...(label.path ? { path: label.path.map(([px, py]) => [px + dx, py + dy]) } : {}),
+            }])) : null;
         }
     }
 
@@ -941,7 +953,7 @@ export class MapEngine {
         } else if (g.kind === 'label-drag') {
             const d = this.labelDrag;
             this.labelDrag = null;
-            if (d.moved) this.host.onLabelsMoved?.(d.layer, d.items.map((it) => ({ id: it.label.id, x: it.x, y: it.y, path: it.path })));
+            if (d.positions) this.host.onLabelsMoved?.(d.layerId, d.items, d.positions);
         }
     }
 
@@ -1237,8 +1249,8 @@ export class MapEngine {
             this.host.onLabelSelection?.();
             if (editable && ids.size) {
                 const items = (hit.layer.content || []).filter((l) => ids.has(l.id))
-                    .map((l) => ({ label: l, x: l.x, y: l.y, path: l.path ? l.path.map((p) => p.slice()) : null }));
-                this.labelDrag = { layer: hit.layer, items, startX: x, startY: y, moved: false };
+                    .map(({ id, x, y, path }) => ({ id, x, y, path }));
+                this.labelDrag = { layerId: hit.layer.id, items, startX: x, startY: y, positions: null };
                 this.gesture = { kind: 'label-drag' };
             }
             this.requestRender();
@@ -1436,7 +1448,7 @@ export class MapEngine {
     }
 
     /**
-     * Draw layer `src` (with its mask, opacity and blend mode) into layer
+     * Draw layer `src` (with its mask and opacity) into layer
      * `dst` tile by tile. Stage encoded results without touching editable
      * canvases or published pointers.
      */
@@ -1480,7 +1492,6 @@ export class MapEngine {
                     if (base) ctx.drawImage(base, 0, 0);
                     ctx.save();
                     ctx.globalAlpha = src.opacity;
-                    ctx.globalCompositeOperation = compositeOp(src.blend_mode);
                     ctx.drawImage(tmp, 0, 0);
                     ctx.restore();
                     const blob = await new Promise((resolve) => out.toBlob(resolve, 'image/png'));

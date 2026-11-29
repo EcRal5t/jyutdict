@@ -64,3 +64,9 @@ export const KIND_LABELS = {
 export function compositeOp(mode) {
     return mode === 'normal' || mode === 'pass-through' ? 'source-over' : mode;
 }
+
+export function canMergePaintLayers(source, target) {
+    return source?.kind === 'paint' && target?.kind === 'paint' && source.visible && target.visible &&
+        source.blend_mode === 'normal' && target.blend_mode === 'normal' &&
+        !source.style?.hatch && !target.style?.hatch && !target.has_mask && target.opacity === 1;
+}

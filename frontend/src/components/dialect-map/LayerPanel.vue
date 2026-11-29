@@ -1,6 +1,6 @@
 <script setup>
 import { computed, ref, watch } from 'vue';
-import { BLEND_LABELS, KIND_LABELS } from '@/dialect-map/constants.js';
+import { BLEND_LABELS, KIND_LABELS, canMergePaintLayers } from '@/dialect-map/constants.js';
 
 const props = defineProps({
     state: { type: Object, required: true },
@@ -178,8 +178,10 @@ function commit(important) {
                     <button type="button" class="px-2 py-1 text-xs border border-gray-400 hover:border-accent hover:text-accent" @click="emit('delete', active)">刪除</button>
                 </template>
                 <button v-if="active.kind !== 'group'" type="button" class="px-2 py-1 text-xs border border-gray-400" title="在上方建立一份完全相同的圖層" @click="emit('duplicate', active)">複製</button>
-                <button v-if="isMine(active) && below" type="button" class="px-2 py-1 text-xs border border-gray-400"
-                    :title="`把此圖層畫進下方的「${below.name}」，然後刪除此圖層`" @click="emit('merge-down', active, below)">向下合併</button>
+                <button v-if="isMine(active) && below" type="button" class="px-2 py-1 text-xs border border-gray-400 disabled:opacity-40"
+                    :disabled="!canMergePaintLayers(active, below)"
+                    :title="canMergePaintLayers(active, below) ? `把此圖層畫進下方的「${below.name}」，然後刪除此圖層` : '此組圖層的顯示效果無法保留在合併結果中'"
+                    @click="emit('merge-down', active, below)">向下合併</button>
             </div>
             <fieldset :disabled="!isMine(active)" class="space-y-2 disabled:opacity-60">
                 <label class="block">

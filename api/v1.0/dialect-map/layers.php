@@ -106,12 +106,20 @@ try {
         dialectMapBeginSnapshot($dbh);
         $layer = dialectMapLayerRow($dbh, $layerId);
         $source = dialectMapLayerRow($dbh, $sourceId);
-        if (!in_array($source['kind'], ['paint', 'doubt'], true) || !in_array($layer['kind'], ['paint', 'doubt'], true)) {
-            outputJson(['error' => 'Only raster layers can be merged'], 400);
-        }
         if ((int)$source['changed_seq'] !== ($body['source_seq'] ?? null) ||
             (int)$layer['changed_seq'] !== ($body['target_seq'] ?? null)) {
             outputJson(['error' => 'Layers changed during merge', 'code' => 'STALE_MERGE'], 409);
+        }
+        $parent = $source['parent_id'] === null ? null : (int)$source['parent_id'];
+        $siblings = dialectMapLayersSiblings($dbh, $parent);
+        $index = array_search($sourceId, $siblings, true);
+        $sourceStyle = json_decode((string)$source['style_json'], true);
+        $targetStyle = json_decode((string)$layer['style_json'], true);
+        if ($index === false || $index === 0 || $siblings[$index - 1] !== $layerId ||
+            $source['kind'] !== 'paint' || $layer['kind'] !== 'paint' || !$source['visible'] || !$layer['visible'] ||
+            $source['blend_mode'] !== 'normal' || $layer['blend_mode'] !== 'normal' ||
+            !empty($sourceStyle['hatch']) || !empty($targetStyle['hatch']) || $layer['has_mask'] || (int)$layer['opacity'] !== 1000) {
+            outputJson(['error' => 'This merge cannot preserve the layers’ appearance', 'code' => 'UNSAFE_MERGE'], 409);
         }
         $changes = [];
         foreach ($tiles as $tile) {

@@ -3,10 +3,10 @@
  * POST /api/v1.0/dialect-map/comments  (team-only discussion pinned on the map)
  *   { action: create, x, y, radius?, layer_id?, body }   new thread at z0 canvas pixels
  *   { action: reply, parent_id, body }
- *   { action: edit, id, body }                            own comments only
+ *   { action: edit, id, body, base_body }                 own comments only
  *   { action: resolve, id, resolved }                     threads only
  *   { action: move, id, x, y, radius? }                   threads only
- *   { action: delete, id }                                own comments (admins: any)
+ *   { action: delete, id }                                own comments only
  * Changes are delivered by the state feed.
  */
 
@@ -91,8 +91,12 @@ switch ($action) {
         if ((int)$row['user_id'] !== $userId) {
             outputJson(['error' => 'You can only edit your own comments'], 403);
         }
+        $text = dialectMapCommentBody($body);
+        if (isset($body['base_body']) && $row['body'] !== $body['base_body'] && $row['body'] !== $text) {
+            outputJson(['error' => 'This comment was changed in another session', 'code' => 'STALE_COMMENT'], 409);
+        }
         $dbh->prepare('UPDATE `dialect_map_comments` SET `body` = ?, `updated_at` = NOW(), `changed_seq` = ? WHERE `id` = ?')
-            ->execute([dialectMapCommentBody($body), $seq, (int)$row['id']]);
+            ->execute([$text, $seq, (int)$row['id']]);
         $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
 

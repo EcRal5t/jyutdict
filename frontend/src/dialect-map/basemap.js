@@ -39,12 +39,21 @@ export class Basemap {
     load() {
         if (!this.promise) {
             this.promise = Promise.all([
-                fetch(`${DATA_BASE}/basemap.json`).then((r) => r.json()),
-                fetch(`${DATA_BASE}/basemap.bin`).then((r) => r.arrayBuffer()),
+                fetch(`${DATA_BASE}/basemap.json`).then((r) => {
+                    if (!r.ok) throw new Error('底圖索引載入失敗');
+                    return r.json();
+                }),
+                fetch(`${DATA_BASE}/basemap.bin`).then((r) => {
+                    if (!r.ok) throw new Error('底圖資料載入失敗');
+                    return r.arrayBuffer();
+                }),
             ]).then(([meta, buf]) => {
-                for (const c of meta.classes) this.classes.set(c.name, decodeClass(buf, c));
+                this.classes = new Map(meta.classes.map((c) => [c.name, decodeClass(buf, c)]));
                 this.ready = true;
                 this.onReady?.();
+            }).catch((err) => {
+                this.promise = null;
+                throw err;
             });
         }
         return this.promise;

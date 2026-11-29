@@ -18,7 +18,10 @@ const current = computed(() => (props.selectedId ? props.notes.find((n) => n.id 
 const editing = computed(() => props.draft || current.value);
 
 const form = ref(null);
+const saving = ref(false);
 let savedFields;
+let baseFields;
+let submission = null;
 watch([current, () => props.draft], ([note, draft], [previous, previousDraft] = []) => {
     const n = props.draft ? { kind: 'reference', status: 'open', title: '', source: '', year: '', pages: '', body: '' } : current.value;
     const next = n ? {
@@ -26,10 +29,16 @@ watch([current, () => props.draft], ([note, draft], [previous, previousDraft] = 
     } : null;
     if (next && savedFields && !draft && !previousDraft && note?.id === previous?.id) {
         for (const key of Object.keys(next)) {
-            if (form.value[key] === savedFields[key]) form.value[key] = next[key];
+            if (form.value[key] === savedFields[key] || form.value[key] === next[key]) {
+                form.value[key] = next[key];
+                baseFields[key] = next[key];
+            } else if (submission?.id === note.id && submission.fields[key] === next[key]) {
+                baseFields[key] = next[key];
+            }
         }
     } else {
         form.value = next && { ...next };
+        baseFields = next && { ...next };
     }
     savedFields = next;
 }, { immediate: true });
@@ -44,12 +53,22 @@ const list = computed(() => {
 });
 
 function save() {
-    const f = form.value;
-    if (!f.title.trim()) {
+    if (saving.value) return;
+    const fields = { ...form.value, title: form.value.title.trim() };
+    if (!fields.title) {
         emit('error', '請填寫標題');
         return;
     }
-    emit('save', { ...f, title: f.title.trim() });
+    const changed = Object.keys(fields).filter((key) => props.draft || fields[key] !== savedFields[key]);
+    if (!changed.length) return;
+    const patch = Object.fromEntries(changed.map((key) => [key, fields[key]]));
+    const base = props.draft ? null : Object.fromEntries(changed.map((key) => [key, baseFields[key]]));
+    submission = { id: current.value?.id, fields: patch };
+    saving.value = true;
+    emit('save', patch, base, () => {
+        submission = null;
+        saving.value = false;
+    });
 }
 
 function lonlat([x, y]) {
@@ -258,7 +277,7 @@ async function importCsv(e) {
                 </div>
                 <textarea v-model="form.body" rows="5" class="w-full px-2 py-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800" placeholder="說明、摘錄、結論"></textarea>
                 <div class="flex gap-1">
-                    <button type="button" class="px-3 py-1 text-xs bg-accent text-white shadow-[2px_2px_0_rgba(0,0,0,0.2)]" @click="save">{{ draft ? '建立' : '保存' }}</button>
+                    <button type="button" class="px-3 py-1 text-xs bg-accent text-white shadow-[2px_2px_0_rgba(0,0,0,0.2)] disabled:opacity-40" :disabled="saving" @click="save">{{ draft ? '建立' : '保存' }}</button>
                     <button v-if="current" type="button" class="px-3 py-1 text-xs border border-gray-400 hover:border-accent hover:text-accent" @click="emit('delete', current)">刪除</button>
                     <button v-if="draft" type="button" class="px-3 py-1 text-xs" @click="emit('cancel-draft')">取消</button>
                 </div>

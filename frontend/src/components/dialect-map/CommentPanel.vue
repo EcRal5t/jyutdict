@@ -16,6 +16,8 @@ const radius = ref(0);
 const attach = ref(false);
 const editing = ref(null);
 const editText = ref('');
+const submitting = ref(false);
+let editBase = '';
 
 const all = computed(() => Object.values(props.state.comments));
 const threads = computed(() => all.value
@@ -37,27 +39,37 @@ function mine(c) {
     return c.user_id === props.state.me?.user_id;
 }
 
+function submit(payload, onSaved) {
+    if (submitting.value) return;
+    submitting.value = true;
+    emit('action', payload, (saved) => {
+        submitting.value = false;
+        if (saved) onSaved();
+    });
+}
+
 function createThread() {
     if (!text.value.trim() || !props.draft) return;
-    emit('action', {
+    submit({
         action: 'create', x: props.draft.x, y: props.draft.y, body: text.value.trim(),
         radius: Number(radius.value) || null, layer_id: attach.value ? props.activeLayerId : null,
+    }, () => {
+        text.value = '';
+        radius.value = 0;
     });
-    text.value = '';
-    radius.value = 0;
 }
 function sendReply() {
     if (!reply.value.trim() || !open.value) return;
-    emit('action', { action: 'reply', parent_id: open.value.id, body: reply.value.trim() });
-    reply.value = '';
+    submit({ action: 'reply', parent_id: open.value.id, body: reply.value.trim() }, () => { reply.value = ''; });
 }
 function startEdit(c) {
     editing.value = c.id;
     editText.value = c.body;
+    editBase = c.body;
 }
 function saveEdit(c) {
-    if (editText.value.trim()) emit('action', { action: 'edit', id: c.id, body: editText.value.trim() });
-    editing.value = null;
+    if (editText.value.trim()) submit({ action: 'edit', id: c.id, body: editText.value.trim(), base_body: editBase },
+        () => { if (editing.value === c.id) editing.value = null; });
 }
 </script>
 
@@ -65,7 +77,7 @@ function saveEdit(c) {
     <div class="flex flex-col h-full min-h-0 text-sm">
         <div v-if="draft" class="p-2 border-b border-gray-200 dark:border-slate-700 space-y-2 bg-accent/5">
             <div class="text-xs text-gray-500">新評論（地圖上已標記位置）</div>
-            <textarea v-model="text" rows="3" class="w-full px-2 py-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800"
+            <textarea v-model="text" :disabled="submitting" rows="3" class="w-full px-2 py-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800"
                 placeholder="說明此處的問題、資料來源或待查事項"></textarea>
             <div class="flex items-center gap-2 text-xs flex-wrap">
                 <label class="flex items-center gap-1">範圍半徑
@@ -76,7 +88,7 @@ function saveEdit(c) {
                 </label>
             </div>
             <div class="flex gap-1">
-                <button type="button" class="px-3 py-1 text-xs bg-accent text-white" @click="createThread">發佈</button>
+                <button type="button" class="px-3 py-1 text-xs bg-accent text-white disabled:opacity-40" :disabled="submitting" @click="createThread">發佈</button>
                 <button type="button" class="px-3 py-1 text-xs" @click="emit('cancel-draft')">取消</button>
             </div>
         </div>
@@ -101,22 +113,22 @@ function saveEdit(c) {
                     </div>
                     <div v-if="c.deleted" class="italic text-gray-400">（已刪除）</div>
                     <template v-else-if="editing === c.id">
-                        <textarea v-model="editText" rows="3" class="w-full px-2 py-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800"></textarea>
-                        <button type="button" class="text-xs underline mr-2" @click="saveEdit(c)">保存</button>
+                        <textarea v-model="editText" :disabled="submitting" rows="3" class="w-full px-2 py-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800"></textarea>
+                        <button type="button" class="text-xs underline mr-2" :disabled="submitting" @click="saveEdit(c)">保存</button>
                         <button type="button" class="text-xs" @click="editing = null">取消</button>
                     </template>
                     <div v-else class="whitespace-pre-wrap break-words">{{ c.body }}</div>
                     <div v-if="!c.deleted && editing !== c.id" class="flex gap-2 text-xs text-gray-500">
                         <button v-if="mine(c)" type="button" class="underline" @click="startEdit(c)">編輯</button>
-                        <button type="button" class="underline" @click="emit('action', { action: 'delete', id: c.id })">刪除</button>
+                        <button v-if="mine(c)" type="button" class="underline" @click="emit('action', { action: 'delete', id: c.id })">刪除</button>
                     </div>
                 </div>
                 <div v-if="open.resolved_at" class="text-xs text-gray-500">已由 {{ open.resolved_by_name }} 於 {{ open.resolved_at }} 標為已解決</div>
             </div>
             <div class="p-2 border-t border-gray-200 dark:border-slate-700 flex gap-1">
-                <textarea v-model="reply" rows="2" class="flex-1 min-w-0 px-2 py-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800" placeholder="回覆"
+                <textarea v-model="reply" :disabled="submitting" rows="2" class="flex-1 min-w-0 px-2 py-1 border border-gray-300 dark:border-slate-600 bg-white dark:bg-slate-800" placeholder="回覆"
                     @keydown.ctrl.enter="sendReply" @keydown.meta.enter="sendReply"></textarea>
-                <button type="button" class="px-3 text-xs bg-accent text-white" @click="sendReply">回覆</button>
+                <button type="button" class="px-3 text-xs bg-accent text-white disabled:opacity-40" :disabled="submitting" @click="sendReply">回覆</button>
             </div>
         </template>
 
