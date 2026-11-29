@@ -17,7 +17,7 @@ if (!isset($_COOKIE[session_name()])) {
     outputJson(['user' => null]);
 }
 
-require_once __DIR__ . '/../core/Session.php';
+require_once __DIR__ . '/../core/session.php';
 startAppSession();
 if (!isset($_SESSION['user_id'])) {
     outputJson(['user' => null]);
