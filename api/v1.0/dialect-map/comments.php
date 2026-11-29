@@ -57,7 +57,7 @@ function dialectMapCommentPoint($body) {
     return [(int)round($x), (int)round($y), $radius ?: null];
 }
 
-$seq = dialectMapNextSeq($dbh);
+$seq = dialectMapBeginChange($dbh);
 
 switch ($action) {
     case 'create':
@@ -67,7 +67,9 @@ switch ($action) {
             'INSERT INTO `dialect_map_comments` (`x`, `y`, `radius`, `layer_id`, `body`, `user_id`, `changed_seq`)
              VALUES (?, ?, ?, ?, ?, ?, ?)'
         )->execute([$x, $y, $radius, $layerId, dialectMapCommentBody($body), $userId, $seq]);
-        outputJson(['ok' => true, 'id' => (int)$dbh->lastInsertId(), 'seq' => $seq]);
+        $id = (int)$dbh->lastInsertId();
+        $dbh->commit();
+        outputJson(['ok' => true, 'id' => $id, 'seq' => $seq]);
 
     case 'reply':
         $parent = dialectMapCommentRow($dbh, (int)($body['parent_id'] ?? 0));
@@ -81,6 +83,7 @@ switch ($action) {
         // Bump the thread so lists sort by activity.
         $dbh->prepare('UPDATE `dialect_map_comments` SET `updated_at` = NOW(), `changed_seq` = ? WHERE `id` = ?')
             ->execute([$seq, (int)$parent['id']]);
+        $dbh->commit();
         outputJson(['ok' => true, 'id' => $id, 'seq' => $seq]);
 
     case 'edit':
@@ -90,6 +93,7 @@ switch ($action) {
         }
         $dbh->prepare('UPDATE `dialect_map_comments` SET `body` = ?, `updated_at` = NOW(), `changed_seq` = ? WHERE `id` = ?')
             ->execute([dialectMapCommentBody($body), $seq, (int)$row['id']]);
+        $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
 
     case 'resolve':
@@ -102,6 +106,7 @@ switch ($action) {
             'UPDATE `dialect_map_comments` SET `resolved_at` = ' . ($resolved ? 'NOW()' : 'NULL') . ', `resolved_by` = ?,
                 `updated_at` = NOW(), `changed_seq` = ? WHERE `id` = ?'
         )->execute([$resolved ? $userId : null, $seq, (int)$row['id']]);
+        $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
 
     case 'move':
@@ -112,6 +117,7 @@ switch ($action) {
         [$x, $y, $radius] = dialectMapCommentPoint($body);
         $dbh->prepare('UPDATE `dialect_map_comments` SET `x` = ?, `y` = ?, `radius` = ?, `changed_seq` = ? WHERE `id` = ?')
             ->execute([$x, $y, $radius, $seq, (int)$row['id']]);
+        $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
 
     case 'delete':
@@ -122,6 +128,7 @@ switch ($action) {
         }
         $dbh->prepare('UPDATE `dialect_map_comments` SET `deleted_at` = NOW(), `changed_seq` = ? WHERE `id` = ? OR `parent_id` = ?')
             ->execute([$seq, (int)$row['id'], $row['parent_id'] === null ? (int)$row['id'] : -1]);
+        $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
 }
 

@@ -3,7 +3,7 @@
  * Dialect map housekeeping. Prints the plan by default.
  *
  * 1. History compaction: unimportant, closed paint/meta/labels revisions older
- *    than N days are merged into one revision per layer, kind and day.
+ *    than N days are merged in consecutive runs within a layer, kind and day.
  *    Important revisions, structural revisions (create/delete/import/revert/
  *    restore/...) and anything within N days are kept as they are.
  * 2. Blob GC: tile/composite PNGs referenced by nothing (current tiles, tile
@@ -38,21 +38,39 @@ echo 'Mode: ' . ($apply ? 'apply' : 'dry-run') . ", compact history older than {
 // 1. History compaction
 // ---------------------------------------------------------------------------
 
+if ($apply) {
+    $dbh->beginTransaction();
+    dialectMapClock($dbh, 'changes', true);
+}
 $stmt = $dbh->prepare(
-    "SELECT `id`, `layer_id`, `kind`, DATE(`created_at`) AS `day`, `meta_before`, `meta_after`, `message`
-     FROM `dialect_map_revisions`
-     WHERE `important` = 0 AND `open` = 0 AND `kind` IN ('paint', 'meta', 'labels')
-       AND `created_at` < NOW() - INTERVAL ? DAY
-     ORDER BY `layer_id`, `kind`, `day`, `id`"
+    "SELECT *, DATE(`created_at`) AS `day`, `created_at` < NOW() - INTERVAL ? DAY AS `old`
+     FROM `dialect_map_revisions` ORDER BY `layer_id`, `id`" . ($apply ? ' FOR UPDATE' : '')
 );
 $stmt->execute([$days]);
 $buckets = [];
-foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-    $buckets["{$row['layer_id']}|{$row['kind']}|{$row['day']}"][] = $row;
+$run = [];
+$runKey = null;
+while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+    $eligible = $row['old'] && !$row['important'] && !$row['open'] &&
+        in_array($row['kind'], ['paint', 'meta', 'labels'], true);
+    if ($eligible && $row['kind'] === 'meta') {
+        $before = json_decode((string)$row['meta_before'], true) ?: [];
+        $after = json_decode((string)$row['meta_after'], true) ?: [];
+        foreach (['parent_id', 'position', 'has_mask', 'mask_default'] as $field) {
+            if (($before[$field] ?? null) !== ($after[$field] ?? null)) $eligible = false;
+        }
+        if ($row['tile_count']) $eligible = false;
+    }
+    $key = $eligible ? "{$row['layer_id']}|{$row['kind']}|{$row['day']}" : null;
+    if ($key === null || $key !== $runKey) {
+        if (count($run) > 1) $buckets[] = $run;
+        $run = [];
+    }
+    if ($eligible) $run[] = $row;
+    $runKey = $key;
 }
-$buckets = array_filter($buckets, function ($rows) {
-    return count($rows) > 1;
-});
+if (count($run) > 1) $buckets[] = $run;
+
 $mergedAway = array_sum(array_map(function ($rows) {
     return count($rows) - 1;
 }, $buckets));
@@ -67,7 +85,6 @@ if ($apply) {
         }, $rows);
         $others = array_slice($ids, 0, -1);
         $in = implode(',', array_fill(0, count($ids), '?'));
-        $dbh->beginTransaction();
         try {
             if ($first['kind'] === 'paint') {
                 // Per tile: old hash of the earliest change, new hash of the latest.
@@ -112,12 +129,13 @@ if ($apply) {
             $inOthers = implode(',', array_fill(0, count($others), '?'));
             $dbh->prepare("DELETE FROM `dialect_map_revisions` WHERE `id` IN ({$inOthers})")->execute($others);
             dialectMapRefreshRevisionStats($dbh, (int)$last['id']);
-            $dbh->commit();
         } catch (Throwable $e) {
             $dbh->rollBack();
             fwrite(STDERR, "Merge failed for revisions " . implode(',', $ids) . ': ' . $e->getMessage() . PHP_EOL);
+            exit(1);
         }
     }
+    $dbh->commit();
 }
 
 // ---------------------------------------------------------------------------

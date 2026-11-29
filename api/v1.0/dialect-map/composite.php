@@ -41,8 +41,8 @@ if ($method === 'GET') {
     $etag = '"' . $composite['hash'] . '"';
     header('Content-Type: image/png');
     header('ETag: ' . $etag);
-    // Versioned URLs never change; the bare URL is revalidated.
-    header(isset($_GET['v']) ? 'Cache-Control: public, max-age=31536000, immutable' : 'Cache-Control: public, max-age=60');
+    // The v parameter busts the browser cache; this endpoint always serves the current pin.
+    header('Cache-Control: public, max-age=0, must-revalidate');
     header('Content-Disposition: inline; filename="jyutdict-dialect-map.png"');
     if (trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? '')) === $etag) {
         http_response_code(304);
@@ -69,11 +69,11 @@ if (!is_dir($uploadDir)) {
     @mkdir($uploadDir, 0775, true);
 }
 
-function dialectMapCompositeUpload(PDO $dbh, $id, $userId) {
+function dialectMapCompositeUpload(PDO $dbh, $id, $userId, $forUpdate = false) {
     if (!is_string($id) || !preg_match('/^[0-9a-f]{32}$/', $id)) {
         outputJson(['error' => 'Invalid upload id'], 400);
     }
-    $stmt = $dbh->prepare('SELECT * FROM `dialect_map_uploads` WHERE `id` = ? AND `user_id` = ?');
+    $stmt = $dbh->prepare('SELECT * FROM `dialect_map_uploads` WHERE `id` = ? AND `user_id` = ?' . ($forUpdate ? ' FOR UPDATE' : ''));
     $stmt->execute([$id, $userId]);
     $row = $stmt->fetch(PDO::FETCH_ASSOC);
     if (!$row) {
@@ -98,7 +98,8 @@ if ($action === 'start') {
 }
 
 if ($action === 'chunk') {
-    $row = dialectMapCompositeUpload($dbh, $_GET['id'] ?? '', $userId);
+    $dbh->beginTransaction();
+    $row = dialectMapCompositeUpload($dbh, $_GET['id'] ?? '', $userId, true);
     if ((int)($_GET['index'] ?? -1) !== (int)$row['chunks']) {
         outputJson(['error' => 'Unexpected chunk index', 'expected' => (int)$row['chunks']], 409);
     }
@@ -107,26 +108,38 @@ if ($action === 'chunk') {
         || (int)$row['bytes'] + strlen($bytes) > DIALECT_MAP_COMPOSITE_MAX) {
         outputJson(['error' => 'Invalid chunk'], 400);
     }
-    file_put_contents("{$uploadDir}/{$row['id']}.part", $bytes, FILE_APPEND | LOCK_EX);
+    $part = fopen("{$uploadDir}/{$row['id']}.part", 'c+b');
+    $offset = (int)$row['bytes'];
+    if (!$part || fstat($part)['size'] < $offset || !ftruncate($part, $offset) ||
+        fseek($part, $offset) !== 0 || fwrite($part, $bytes) !== strlen($bytes) || !fflush($part)) {
+        if ($part) fclose($part);
+        outputJson(['error' => 'Could not write upload chunk'], 503);
+    }
+    fclose($part);
     $dbh->prepare('UPDATE `dialect_map_uploads` SET `chunks` = `chunks` + 1, `bytes` = `bytes` + ? WHERE `id` = ?')
         ->execute([strlen($bytes), $row['id']]);
+    $dbh->commit();
     outputJson(['ok' => true]);
 }
 
 if ($action === 'finish') {
-    $row = dialectMapCompositeUpload($dbh, $_GET['id'] ?? '', $userId);
+    $dbh->beginTransaction();
+    $row = dialectMapCompositeUpload($dbh, $_GET['id'] ?? '', $userId, true);
     $path = "{$uploadDir}/{$row['id']}.part";
     $bytes = is_file($path) ? file_get_contents($path) : '';
-    @unlink($path);
-    $dbh->prepare('DELETE FROM `dialect_map_uploads` WHERE `id` = ?')->execute([$row['id']]);
     $info = $bytes !== '' ? @getimagesizefromstring($bytes) : false;
-    if (substr((string)$bytes, 0, 8) !== "\x89PNG\r\n\x1a\n" || !$info
+    if (!is_string($bytes) || strlen($bytes) !== (int)$row['bytes'] ||
+        substr($bytes, 0, 8) !== "\x89PNG\r\n\x1a\n" || !$info
         || $info[0] !== DIALECT_MAP_COMPOSITE_W || $info[1] !== DIALECT_MAP_COMPOSITE_H) {
         outputJson(['error' => 'Composite must be a ' . DIALECT_MAP_COMPOSITE_W . 'x' . DIALECT_MAP_COMPOSITE_H . ' PNG'], 400);
     }
-    $current = dialectMapGetMeta($dbh, 'composite');
-    if ($current && (int)$current['seq'] > (int)$row['based_on_seq']) {
-        outputJson(['ok' => true, 'ignored' => 'A newer composite is already published']);
+    // Check and publish against a locked content version, including concurrent publishers.
+    dialectMapClock($dbh, 'changes', true);
+    if (dialectMapContentSeq($dbh) !== (int)$row['based_on_seq']) {
+        $dbh->prepare('DELETE FROM `dialect_map_uploads` WHERE `id` = ?')->execute([$row['id']]);
+        $dbh->commit();
+        @unlink($path);
+        outputJson(['error' => 'Map changed during export; render a new snapshot', 'code' => 'STALE_COMPOSITE'], 409);
     }
     $hash = dialectMapPutBlob($bytes);
     $stmt = $dbh->prepare('SELECT `nickname`, `email` FROM `users` WHERE `id` = ?');
@@ -138,6 +151,9 @@ if ($action === 'finish') {
         'by' => dialectMapDisplayName($stmt->fetch(PDO::FETCH_ASSOC) ?: []),
         'bytes' => strlen($bytes),
     ]);
+    $dbh->prepare('DELETE FROM `dialect_map_uploads` WHERE `id` = ?')->execute([$row['id']]);
+    $dbh->commit();
+    @unlink($path);
     outputJson(['ok' => true, 'hash' => $hash]);
 }
 

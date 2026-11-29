@@ -99,6 +99,7 @@ export class MapEngine {
         this.noteCache = new WeakMap();
         this.inspectPoint = null;
         this.undoStack = [];
+        this.pendingEdits = new Set();
         this.redoStack = [];
         this.showBasemap = true;
         this.showLabels = true;
@@ -150,6 +151,7 @@ export class MapEngine {
     }
 
     destroy() {
+        this.store.dispose();
         this.resizeObserver.disconnect();
         window.removeEventListener('keydown', this.onKey);
         window.removeEventListener('keyup', this.onKey);
@@ -277,7 +279,7 @@ export class MapEngine {
         const sv = this.screenView();
         // Hatch spacing is in screen px: z ≥ 1 tiles show at ~1:1, z0 tiles may be magnified.
         const mag = 2 ** Math.round(Math.log2(Math.max(1, v.zoom * v.dpr)));
-        if (!this.exporting) this.compositor.setHatchScale(v.dpr, v.dpr / mag);
+        this.compositor.setHatchScale(v.dpr, v.dpr / mag);
         ctx.setTransform(v.dpr, 0, 0, v.dpr, 0, 0);
         ctx.globalCompositeOperation = 'source-over';
         ctx.globalAlpha = 1;
@@ -752,11 +754,7 @@ export class MapEngine {
         const g = this.gesture;
         if (!g) return;
         if (g.kind === 'stroke') {
-            this.painter.endStroke()?.then((edit) => {
-                if (edit) {
-                    edit.restore('before');
-                }
-            });
+            this.finishStroke(true);
         } else if (g.kind === 'filter') {
             const edit = this.painter.endFilter();
             if (edit) edit.restore('before');
@@ -908,11 +906,22 @@ export class MapEngine {
         }
     }
 
+    finishStroke(cancel = false) {
+        const finished = this.painter.endStroke();
+        if (!finished) return;
+        const pending = finished.then((edit) => {
+            if (cancel) edit?.restore('before');
+            else this.pushUndo(edit);
+        }).catch((err) => this.host.onStatus?.(err.message))
+            .finally(() => this.pendingEdits.delete(pending));
+        this.pendingEdits.add(pending);
+    }
+
     endTool(x, y) {
         const g = this.gesture;
         if (!g) return;
         if (g.kind === 'stroke') {
-            this.painter.endStroke()?.then((edit) => this.pushUndo(edit));
+            this.finishStroke();
         } else if (g.kind === 'filter') {
             this.pushUndo(this.painter.endFilter());
         } else if (g.kind === 'lasso') {
@@ -1057,7 +1066,7 @@ export class MapEngine {
                         src = c.canvas;
                     } else {
                         const t = this.store.tile(layerId, 0, z, tx, ty);
-                        if (t.state === 'loading') complete = false;
+                        if (t.state !== 'ready' && t.state !== 'empty') complete = false;
                         src = t.src;
                     }
                     if (src) {
@@ -1438,7 +1447,10 @@ export class MapEngine {
             const ed = this.store.editableEntry(l, p, x, y);
             if (ed) return ed.canvas;
             const h = this.store.hash(l, p, 0, x, y);
-            return h ? this.store.loadImage(h) : null;
+            if (!h) return null;
+            const image = await this.store.loadImage(h);
+            if (!image) throw new Error(`圖塊 ${x},${y} 載入失敗，已保留來源圖層`);
+            return image;
         };
         for (let i = 0; i < tiles.length; i++) {
             const [x, y] = tiles[i];

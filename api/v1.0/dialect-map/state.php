@@ -22,7 +22,9 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
 }
 
 $since = max(0, (int)($_GET['since'] ?? 0));
-$seq = dialectMapCurrentSeq($dbh);
+dialectMapBeginSnapshot($dbh);
+$lockSnapshot = dialectMapLockSnapshot($dbh);
+$seq = dialectMapClock($dbh, 'changes');
 
 $stmt = $dbh->prepare('SELECT * FROM `dialect_map_layers` WHERE `changed_seq` > ? AND (`deleted_at` IS NULL OR ? > 0)');
 $stmt->execute([$since, $since]);
@@ -84,6 +86,8 @@ $labelStyles = dialectMapLabelStyles($dbh);
 $composite = dialectMapGetMeta($dbh, 'composite');
 $contentSeq = dialectMapContentSeq($dbh);
 
+$dbh->commit();
+
 outputJson([
     'seq' => $seq,
     'content_seq' => $contentSeq,
@@ -103,7 +107,7 @@ outputJson([
     ] : null,
     'layers' => $layers,
     'tiles' => $tiles,
-    'locks' => dialectMapLiveLocks($dbh),
+    ...$lockSnapshot,
     'comments' => $comments,
     'notes' => $notes,
     'label_styles' => $since === 0 || $labelStyles['seq'] > $since ? $labelStyles['classes'] : null,

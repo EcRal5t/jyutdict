@@ -20,11 +20,26 @@ function makeDoubtPattern() {
     return c;
 }
 
+export function buildLayerTree(layers) {
+    const byParent = new Map();
+    for (const layer of layers) {
+        if (layer.deleted) continue;
+        const parent = layer.parent_id ?? 0;
+        if (!byParent.has(parent)) byParent.set(parent, []);
+        byParent.get(parent).push(layer);
+    }
+    const build = (parent) => (byParent.get(parent) || [])
+        .sort((a, b) => a.position - b.position || a.id - b.id)
+        .map((layer) => ({ layer, children: layer.kind === 'group' ? build(layer.id) : [] }));
+    return build(0);
+}
+
 export class Compositor {
-    constructor(store, { getTree, isVisible }) {
+    constructor(store, { getTree, isVisible, strict = false }) {
         this.store = store;
         this.getTree = getTree;
         this.isVisible = isVisible;
+        this.strict = strict;
         this.cache = new Map();
         this.pool = [];
         this.doubtTile = null;
@@ -114,10 +129,25 @@ export class Compositor {
         let complete = true;
         for (const node of nodes) {
             const layer = node.layer;
-            if (layer.kind === 'labels' || !this.isVisible(layer)) continue;
+            if (layer.kind === 'labels' || !this.isVisible(layer) || layer.opacity <= 0) continue;
             if (layer.kind === 'group') {
                 if (layer.blend_mode === 'pass-through' && !layer.has_mask) {
-                    complete = this.drawNodes(ctx, node.children, z, x, y, depth) && complete;
+                    if (layer.opacity >= 1) {
+                        complete = this.drawNodes(ctx, node.children, z, x, y, depth) && complete;
+                    } else {
+                        // Blend the children against the real backdrop, then interpolate the entire group.
+                        const [tile, group] = this.temp(depth + 1);
+                        group.drawImage(ctx.canvas, 0, 0);
+                        complete = this.drawNodes(group, node.children, z, x, y, depth + 1) && complete;
+                        ctx.save();
+                        ctx.globalAlpha = layer.opacity;
+                        ctx.globalCompositeOperation = 'destination-out';
+                        ctx.fillStyle = '#000';
+                        ctx.fillRect(0, 0, TILE, TILE);
+                        ctx.globalCompositeOperation = 'lighter';
+                        ctx.drawImage(tile, 0, 0);
+                        ctx.restore();
+                    }
                     continue;
                 }
                 const [tc, tctx] = this.temp(depth + 1);
@@ -129,7 +159,8 @@ export class Compositor {
                 continue;
             }
             const t = this.store.tile(layer.id, 0, z, x, y);
-            if (t.state === 'loading') {
+            if (this.strict && t.state === 'error') throw new Error(`圖層「${layer.name}」的圖塊載入失敗`);
+            if (t.state === 'loading' || t.state === 'error') {
                 complete = false;
                 continue;
             }
@@ -155,7 +186,8 @@ export class Compositor {
     applyMask(tctx, layer, z, x, y) {
         if (!layer.has_mask) return true;
         const m = this.store.tile(layer.id, 1, z, x, y);
-        if (m.state === 'loading') return false;
+        if (this.strict && m.state === 'error') throw new Error(`圖層「${layer.name}」的蒙版載入失敗`);
+        if (m.state === 'loading' || m.state === 'error') return false;
         if (m.state === 'empty') return Number(layer.mask_default) === 1 ? true : null;
         tctx.globalCompositeOperation = 'destination-in';
         tctx.drawImage(m.src, 0, 0);

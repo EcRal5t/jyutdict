@@ -3,8 +3,10 @@
  * public composite export.
  */
 import api from '@/api/dialectMap.js';
-import { TILE, BACKGROUND, DATA_BASE } from './constants.js';
-import { makeCanvas } from './tileStore.js';
+import { TILE, BACKGROUND, DATA_BASE, LABEL_CLASSES } from './constants.js';
+import { makeCanvas, TileStore } from './tileStore.js';
+import { buildLayerTree, Compositor } from './compositor.js';
+import { BASEMAP_STYLES } from './basemap.js';
 import { drawLabelSet, collectLabels, setLabelStyles } from './labels.js';
 
 const POLL_MS = 3000;
@@ -41,12 +43,16 @@ export class Session {
         this.sessionKey = randomKey();
         state.sessionKey = this.sessionKey;
         this.timers = [];
-        this.saving = false;
-        this.polling = false;
+        this.savePromise = null;
+        this.pollPromise = null;
+        this.lockSeq = -1;
+        this.lockObserved = '';
         this.lastActivity = 0;
         this.exportTimer = null;
         this.stopped = false;
-        this.onUnload = () => api.releaseOnUnload(this.sessionKey, this.state.held);
+        this.onUnload = () => {
+            if (!this.hasPendingEdits()) api.releaseOnUnload(this.sessionKey, this.state.held);
+        };
     }
 
     attach(engine) {
@@ -58,7 +64,9 @@ export class Session {
         const data = await api.state(0);
         this.state.canvas = data.canvas;
         this.state.me = data.me;
+        if (this.stopped) return;
         await onCanvas?.(data.canvas);
+        if (this.stopped) return;
         this.apply(data);
         this.state.ready = true;
         this.schedulePoll();
@@ -73,7 +81,7 @@ export class Session {
         clearTimeout(this.pollTimer);
         clearTimeout(this.exportTimer);
         window.removeEventListener('pagehide', this.onUnload);
-        if (this.state.held.length) api.releaseOnUnload(this.sessionKey, this.state.held);
+        this.onUnload();
     }
 
     schedulePoll() {
@@ -84,17 +92,29 @@ export class Session {
         }, document.hidden ? POLL_HIDDEN_MS : POLL_MS);
     }
 
-    async poll() {
-        if (this.polling) return;
-        this.polling = true;
+    async poll(fresh = false) {
+        if (this.stopped) return false;
+        if (this.pollPromise) {
+            if (!fresh) return this.pollPromise;
+            await this.pollPromise;
+            return this.poll();
+        }
+        this.pollPromise = this.readState();
+        return this.pollPromise;
+    }
+
+    async readState() {
         try {
             const data = await api.state(this.state.seq);
+            if (this.stopped) return false;
             this.apply(data);
             this.state.offline = false;
+            return true;
         } catch (err) {
             this.state.offline = true;
+            return false;
         } finally {
-            this.polling = false;
+            this.pollPromise = null;
         }
     }
 
@@ -104,6 +124,7 @@ export class Session {
         let treeChanged = false;
         for (const layer of data.layers || []) {
             const prev = s.layers[layer.id];
+            if (prev && prev.changed_seq > layer.changed_seq) continue;
             if (layer.deleted) {
                 if (prev) {
                     delete s.layers[layer.id];
@@ -136,16 +157,19 @@ export class Session {
             setLabelStyles(data.label_styles);
             this.engine?.requestRender();
         }
-        if (data.locks) this.applyLocks(data.locks);
+        if (data.locks) this.applyLocks(data);
         if (data.composite !== undefined) s.composite = data.composite;
         if (data.content_seq !== undefined) s.contentSeq = data.content_seq;
-        if (data.seq !== undefined) s.seq = Math.max(s.seq, data.seq);
+        if (data.seq !== undefined) s.seq = data.seq;
         s.lastSync = Date.now();
         if ((data.layers || []).length) this.engine?.invalidateAll();
         else if ((data.comments || []).length || (data.notes || []).length) this.engine?.requestRender();
     }
 
-    applyLocks(locks) {
+    applyLocks({ locks, lock_seq: seq, lock_observed: observed }) {
+        if (seq < this.lockSeq || (seq === this.lockSeq && observed <= this.lockObserved)) return;
+        this.lockSeq = seq;
+        this.lockObserved = observed;
         const s = this.state;
         s.locks = locks;
         const hint = this.sessionKey.slice(0, 6);
@@ -172,21 +196,29 @@ export class Session {
 
     async acquire(layerId, force = false) {
         const data = await api.lock(force ? 'force' : 'acquire', this.sessionKey, layerId);
-        this.state.held = [...new Set([...this.state.held, layerId])];
-        this.applyLocks(data.locks);
-        // Make sure we edit the newest tiles.
-        await this.poll();
+        // Use the post-acquire state to enable editing together with the latest tile pointers.
+        if (!await this.poll(true)) throw new Error('已取得編輯鎖，但圖層同步失敗，請稍後再試');
+        if (!this.state.held.includes(layerId)) throw new Error('編輯鎖已被接管');
         return data;
     }
 
-    async release(layerId) {
-        await this.flush(layerId);
-        const data = await api.lock('release', this.sessionKey, layerId);
-        this.state.held = this.state.held.filter((id) => id !== layerId);
-        this.engine?.store.dropLocal(layerId);
-        this.engine?.forgetLayer(layerId);
-        this.applyLocks(data.locks);
-        this.scheduleExport();
+    async release(layerId, saveLabels) {
+        const { releasing } = this.state;
+        if (releasing.includes(layerId)) return;
+        releasing.push(layerId);
+        try {
+            await saveLabels?.(layerId);
+            await this.flush(layerId);
+            const data = await api.lock('release', this.sessionKey, layerId);
+            this.state.held = this.state.held.filter((id) => id !== layerId);
+            this.engine?.store.dropLocal(layerId);
+            this.engine?.forgetLayer(layerId);
+            this.engine?.invalidateAll();
+            this.applyLocks(data);
+            this.scheduleExport();
+        } finally {
+            releasing.splice(releasing.indexOf(layerId), 1);
+        }
     }
 
     touch() {
@@ -198,7 +230,7 @@ export class Session {
         try {
             const active = Date.now() - this.lastActivity < HEARTBEAT_MS * 2;
             const data = await api.lock('heartbeat', this.sessionKey, null, active);
-            this.applyLocks(data.locks);
+            this.applyLocks(data);
         } catch (err) {
             // Next poll reports offline.
         }
@@ -210,23 +242,39 @@ export class Session {
         return this.engine ? this.engine.store.dirtyEntries().length : 0;
     }
 
+    hasPendingEdits() {
+        return !!(this.pendingCount() || Object.keys(this.state.labelDirty).length ||
+            this.savePromise || this.engine?.busy || this.engine?.gesture || this.engine?.pendingEdits?.size);
+    }
+
     async flush(layerId = null) {
-        for (let i = 0; i < 50; i++) {
-            await this.save(layerId, true);
-            const left = this.engine.store.dirtyEntries(layerId).length;
-            if (!left) return;
-            if (this.state.saveError) throw new Error(this.state.saveError);
+        const engine = this.engine;
+        if (!engine) return;
+        if (engine.gesture || engine.busy) throw new Error('請待目前繪畫操作完成後再保存');
+        await Promise.all(engine.pendingEdits || []);
+        if (this.savePromise) await this.savePromise;
+        while (engine.store.dirtyEntries(layerId).length) {
+            if (engine.store.dirtyEntries(layerId).some((e) => !this.state.held.includes(e.l))) {
+                throw new Error('仍有未保存的圖塊，請先取得編輯鎖');
+            }
+            if (!await this.save(layerId, true)) throw new Error(this.state.saveError || '仍有未保存的圖塊');
         }
     }
 
-    async save(onlyLayer = null, force = false) {
-        if (this.saving || !this.engine) return;
-        if (!force && this.engine.gesture) return; // don't upload mid-stroke
+    save(onlyLayer = null, force = false) {
+        if (this.savePromise) return this.savePromise;
+        if (!this.engine || (!force && this.engine.gesture)) return false;
         const s = this.state;
-        const entries = this.engine.store.dirtyEntries(onlyLayer).filter((e) => s.held.includes(e.l) && !e.uploading);
+        const entries = this.engine.store.dirtyEntries(onlyLayer).filter((e) => s.held.includes(e.l));
         s.pending = this.engine.store.dirtyEntries().length;
-        if (!entries.length) return;
-        this.saving = true;
+        if (!entries.length) return true;
+        this.savePromise = this.saveEntries(entries);
+        return this.savePromise;
+    }
+
+    async saveEntries(entries) {
+        const s = this.state;
+        let layerId;
         s.saving = true;
         try {
             const groups = new Map();
@@ -237,24 +285,27 @@ export class Session {
             }
             for (const group of groups.values()) {
                 for (let i = 0; i < group.length; i += BATCH) {
+                    layerId = group[i].l;
                     await this.upload(group.slice(i, i + BATCH));
                 }
             }
             s.saveError = null;
             s.lastSaved = Date.now();
             this.scheduleExport();
+            return true;
         } catch (err) {
             const code = errCode(err);
             if (code === 'STALE_TILES') {
                 s.saveError = '伺服器上的圖塊已被他人修改，請放棄本地修改後重試。';
-                s.staleLayer = entries[0].l;
+                s.staleLayer = layerId;
             } else if (code === 'LOCK_REQUIRED') {
                 s.saveError = '編輯鎖已失效，修改未能保存。';
             } else {
                 s.saveError = `保存失敗：${errMessage(err)}`;
             }
+            return false;
         } finally {
-            this.saving = false;
+            this.savePromise = null;
             s.saving = false;
             s.pending = this.engine.store.dirtyEntries().length;
         }
@@ -262,43 +313,47 @@ export class Session {
 
     async upload(entries) {
         const layer = this.state.layers[entries[0].l];
-        if (!layer) return;
+        if (!layer || !this.state.held.includes(layer.id)) throw new Error('編輯鎖已失效');
         const plane = entries[0].p;
         const form = new FormData();
         const base = {};
         const empty = [];
         const versions = new Map();
-        for (const e of entries) {
-            e.uploading = true;
-            versions.set(e, e.version);
-            const key = `${e.x}_${e.y}`;
-            base[key] = e.base;
-            if (this.isEmpty(e, layer)) {
-                empty.push(key);
-            } else {
-                const blob = await new Promise((r) => e.canvas.toBlob(r, 'image/png'));
-                form.append(`t_${key}`, blob, `${key}.png`);
-            }
-        }
-        form.append('layer_id', String(layer.id));
-        form.append('plane', String(plane));
-        form.append('session_key', this.sessionKey);
-        form.append('base', JSON.stringify(base));
-        form.append('empty', JSON.stringify(empty));
         try {
+            for (const e of entries) {
+                e.uploading = true;
+                versions.set(e, e.version);
+                const key = `${e.x}_${e.y}`;
+                base[key] = e.base;
+                if (this.isEmpty(e, layer)) {
+                    empty.push(key);
+                } else {
+                    const blob = await new Promise((r) => e.canvas.toBlob(r, 'image/png'));
+                    if (!blob) throw new Error('圖塊 PNG 編碼失敗');
+                    form.append(`t_${key}`, blob, `${key}.png`);
+                }
+            }
+            form.append('layer_id', String(layer.id));
+            form.append('plane', String(plane));
+            form.append('session_key', this.sessionKey);
+            form.append('base', JSON.stringify(base));
+            form.append('empty', JSON.stringify(empty));
             const res = await api.uploadTiles(form);
+            if (this.pollPromise) await this.pollPromise;
             const newHash = new Map();
             for (const [l, p, z, x, y, hash] of res.tiles || []) {
                 if (z === 0 && l === layer.id && p === plane) newHash.set(`${x}:${y}`, hash);
             }
             for (const e of entries) {
                 const h = newHash.get(`${e.x}:${e.y}`);
-                if (h !== undefined) e.base = h;
+                if (h === undefined) throw new Error('伺服器未確認保存圖塊');
+                e.base = h;
                 if (e.version === versions.get(e)) e.dirty = false;
             }
-            for (const [l, p, z, x, y, hash] of res.tiles || []) this.engine.store.setHash(l, p, z, x, y, hash);
-            this.state.seq = Math.max(this.state.seq, res.seq || 0);
-            if (res.seq) this.state.contentSeq = Math.max(this.state.contentSeq, res.seq);
+            if (this.state.layers[layer.id] && this.state.seq < res.seq) {
+                for (const [l, p, z, x, y, hash] of res.tiles || []) this.engine.store.setHash(l, p, z, x, y, hash);
+            }
+            // Only a complete poll can acknowledge changes from other editors.
         } finally {
             for (const e of entries) e.uploading = false;
         }
@@ -334,7 +389,7 @@ export class Session {
 
     async maybeExport() {
         if (!this.needsExport() || this.state.exporting) return;
-        if (this.pendingCount()) {
+        if (this.hasPendingEdits()) {
             this.scheduleExport();
             return;
         }
@@ -342,6 +397,7 @@ export class Session {
             await this.exportComposite();
         } catch (err) {
             this.state.exportError = errMessage(err);
+            if (errCode(err) === 'STALE_COMPOSITE') this.scheduleExport();
         }
     }
 
@@ -350,10 +406,10 @@ export class Session {
         s.exporting = true;
         s.exportError = null;
         try {
-            const basedOn = s.contentSeq;
-            const blob = await renderComposite(this.engine, s, onProgress);
-            await api.uploadComposite(blob, basedOn, (f) => onProgress?.(0.8 + f * 0.2));
-            await this.poll();
+            const snapshot = await api.state(0);
+            const blob = await renderComposite(this.engine.basemap, snapshot, onProgress);
+            await api.uploadComposite(blob, snapshot.content_seq, (f) => onProgress?.(0.8 + f * 0.2));
+            await this.poll(true);
         } finally {
             s.exporting = false;
         }
@@ -375,8 +431,8 @@ function loadSeal() {
  * Render the public composite at the old map's size (z0 / 4 = display level 2):
  * background, paint tree, basemap (multiply), labels, seal, date, attribution.
  */
-export async function renderComposite(engine, state, onProgress) {
-    const [W, H] = state.canvas.composite;
+export async function renderComposite(basemap, snapshot, onProgress) {
+    const [W, H] = snapshot.canvas.composite;
     const z = 2;
     const scale = 1 / (1 << z);
     const canvas = makeCanvas(W, H);
@@ -393,36 +449,42 @@ export async function renderComposite(engine, state, onProgress) {
     const rows = Math.ceil(H / TILE);
     const tile = makeCanvas();
     const tctx = tile.getContext('2d');
+    const layers = new Map(snapshot.layers.map((layer) => [layer.id, layer]));
+    const tree = buildLayerTree(layers.values());
+    const store = new TileStore({ getLayer: (id) => layers.get(id), onTileChange() {}, onImageLoaded() {} });
+    const isVisible = (layer) => !!layer.visible;
+    const compositor = new Compositor(store, { getTree: () => tree, isVisible, strict: true });
+    for (const data of snapshot.tiles) store.setHash(...data);
+    await document.fonts?.ready;
     let done = 0;
-    // Hatch spacing is in screen px; the composite is shown at 1:1.
-    engine.exporting = true;
-    engine.compositor.setHatchScale(1, 1);
     try {
-    for (let ty = 0; ty < rows; ty++) {
-        for (let tx = 0; tx < cols; tx++) {
-            for (let attempt = 0; ; attempt++) {
-                tctx.setTransform(1, 0, 0, 1, 0, 0);
-                tctx.globalCompositeOperation = 'source-over';
-                tctx.clearRect(0, 0, TILE, TILE);
-                if (engine.compositor.renderInto(tctx, z, tx, ty)) break;
-                if (attempt > 200) throw new Error('圖塊載入逾時，匯出中止');
-                await new Promise((r) => setTimeout(r, 100));
+        for (let ty = 0; ty < rows; ty++) {
+            for (let tx = 0; tx < cols; tx++) {
+                for (let attempt = 0; ; attempt++) {
+                    tctx.setTransform(1, 0, 0, 1, 0, 0);
+                    tctx.globalCompositeOperation = 'source-over';
+                    tctx.clearRect(0, 0, TILE, TILE);
+                    if (compositor.renderInto(tctx, z, tx, ty)) break;
+                    if (attempt > 200) throw new Error('圖塊載入逾時，匯出中止');
+                    await new Promise((r) => setTimeout(r, 100));
+                }
+                ctx.drawImage(tile, tx * TILE, ty * TILE);
+                done++;
+                onProgress?.((done / (cols * rows)) * 0.6);
             }
-            ctx.drawImage(tile, tx * TILE, ty * TILE);
-            done++;
-            onProgress?.((done / (cols * rows)) * 0.6);
         }
-    }
     } finally {
-        engine.exporting = false;
-        engine.requestRender();
+        store.dispose();
     }
-    await engine.basemap.load();
+    await basemap.load();
     ctx.globalCompositeOperation = 'multiply';
-    engine.basemap.renderInto(ctx, z, 0, 0, { styleZ: z, scale, ox: 0, oy: 0, size: Math.max(W, H) });
+    const enabled = new Set(BASEMAP_STYLES.map((style) => style.cls));
+    basemap.renderInto(ctx, z, 0, 0, { styleZ: z, scale, ox: 0, oy: 0, size: Math.max(W, H), enabled });
     ctx.globalCompositeOperation = 'source-over';
     const view = { scale, ox: 0, oy: 0, width: W, height: H };
-    drawLabelSet(ctx, collectLabels(engine.host.getTree(), (l) => !!l.visible), view, { collide: engine.labelCollide, minPx: 0 });
+    drawLabelSet(ctx, collectLabels(tree, isVisible), view, {
+        collide: true, minPx: 0, classes: snapshot.label_styles ?? LABEL_CLASSES,
+    });
     onProgress?.(0.7);
     const [fixed, seal] = await loadSeal();
     ctx.drawImage(seal, fixed.seal.x, fixed.seal.y, fixed.seal.w, fixed.seal.h);
@@ -454,6 +516,7 @@ export function createState() {
         treeVersion: 0,
         locks: [],
         held: [],
+        releasing: [],
         comments: {},
         notes: {},
         labelStyles: null,

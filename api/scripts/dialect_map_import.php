@@ -80,7 +80,7 @@ function dialectMapImportEntry(PDO $dbh, array $e, $parentId, $position, $bundle
     ]);
     $layerId = (int)$dbh->lastInsertId();
     $layer = dialectMapLayerRow($dbh, $layerId);
-    $revision = dialectMapCreateRevision($dbh, $layerId, null, null, 'import', $message);
+    $revision = dialectMapCreateRevision($dbh, $layerId, null, null, 'import', $message, null, dialectMapLayerCheckpoint($layer));
     $dbh->prepare('UPDATE `dialect_map_revisions` SET `important` = 1 WHERE `id` = ?')->execute([$revision]);
     foreach ([0 => 'tiles', 1 => 'mask_tiles'] as $plane => $field) {
         $changes = [];
@@ -103,6 +103,10 @@ function dialectMapImportEntry(PDO $dbh, array $e, $parentId, $position, $bundle
 
 try {
     $dbh->beginTransaction();
+    dialectMapClock($dbh, 'changes', true);
+    if ((int)$dbh->query('SELECT COUNT(*) FROM `dialect_map_layers` WHERE `deleted_at` IS NULL')->fetchColumn() > 0) {
+        throw new RuntimeException('The dialect map is no longer empty');
+    }
     foreach (array_values($manifest['layers']) as $i => $entry) {
         dialectMapImportEntry($dbh, $entry, null, ($i + 1) * 10, $bundle, $message);
     }

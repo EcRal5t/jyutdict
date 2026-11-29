@@ -18,11 +18,20 @@ const current = computed(() => (props.selectedId ? props.notes.find((n) => n.id 
 const editing = computed(() => props.draft || current.value);
 
 const form = ref(null);
-watch([current, () => props.draft], () => {
+let savedFields;
+watch([current, () => props.draft], ([note, draft], [previous, previousDraft] = []) => {
     const n = props.draft ? { kind: 'reference', status: 'open', title: '', source: '', year: '', pages: '', body: '' } : current.value;
-    form.value = n ? {
+    const next = n ? {
         kind: n.kind, status: n.status, title: n.title || '', source: n.source || '', year: n.year || '', pages: n.pages || '', body: n.body || '',
     } : null;
+    if (next && savedFields && !draft && !previousDraft && note?.id === previous?.id) {
+        for (const key of Object.keys(next)) {
+            if (form.value[key] === savedFields[key]) form.value[key] = next[key];
+        }
+    } else {
+        form.value = next && { ...next };
+    }
+    savedFields = next;
 }, { immediate: true });
 
 const list = computed(() => {

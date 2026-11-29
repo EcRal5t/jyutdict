@@ -23,8 +23,8 @@ export function labelStyles() {
     return styles;
 }
 
-export function labelStyle(cls) {
-    return styles[cls] || styles.town || Object.values(styles)[0] || LABEL_CLASSES.town;
+export function labelStyle(cls, classes = styles) {
+    return classes[cls] || classes.town || Object.values(classes)[0] || LABEL_CLASSES.town;
 }
 
 /** Screen font size (CSS px) of a class at a view scale (screen px per z0 px). */
@@ -56,8 +56,8 @@ function toScreen(sv, x, y) {
  * Glyph layout in screen px: { px, font, glyphs: [{ch, x, y, rot}], box: [x0, y0, x1, y1] },
  * or null when the label is hidden at this zoom.
  */
-export function layoutLabel(label, sv, { minPx = 2, force = false } = {}) {
-    const style = labelStyle(label.class);
+export function layoutLabel(label, sv, { minPx = 2, force = false, classes } = {}) {
+    const style = labelStyle(label.class, classes);
     const s = Math.log2(sv.scale);
     if (!force && (s < style.minZoom || s > style.maxZoom)) return null;
     const mult = label.size || 1;
@@ -153,13 +153,13 @@ function overlaps(a, b) {
  * order. With `collide`, lower-priority labels that would overlap a placed
  * one are skipped. Returns the placements [{layer, label, box}] (for hit tests).
  */
-export function drawLabelSet(ctx, entries, sv, { collide = false, selected = null, minPx = 2 } = {}) {
+export function drawLabelSet(ctx, entries, sv, { collide = false, selected = null, minPx = 2, classes } = {}) {
     const margin = 200;
     const items = [];
     entries.forEach((e, order) => {
         const key = `${e.layer.id}:${e.label.id}`;
         const isSel = !!selected && selected.has(key);
-        const lay = layoutLabel(e.label, sv, { minPx, force: isSel });
+        const lay = layoutLabel(e.label, sv, { minPx, force: isSel, classes });
         if (!lay) return;
         const b = lay.box;
         if (b[2] < -margin || b[3] < -margin || b[0] > sv.width + margin || b[1] > sv.height + margin) {
@@ -211,7 +211,7 @@ export function drawLabelSet(ctx, entries, sv, { collide = false, selected = nul
     ctx.lineJoin = 'round';
     for (const it of shown) {
         const { layer, label, lay } = it;
-        ctx.globalAlpha = layer.opacity;
+        ctx.globalAlpha = it.opacity ?? layer.opacity;
         ctx.globalCompositeOperation = layer.blend_mode === 'normal' ? 'source-over' : layer.blend_mode;
         const color = label.color || '#000000';
         if (label.anchor) {
@@ -299,15 +299,17 @@ export function hitPlacement(placements, sx, sy, slop = 4, layerFirst = null) {
 /** Collect [{layer, label}] of visible label layers in stacking order. */
 export function collectLabels(tree, isVisible) {
     const out = [];
-    const walk = (nodes, visible) => {
-        for (const node of nodes) {
-            const vis = visible && isVisible(node.layer);
-            if (node.layer.kind === 'group') walk(node.children, vis);
-            else if (node.layer.kind === 'labels' && vis) {
-                for (const label of Array.isArray(node.layer.content) ? node.layer.content : []) out.push({ layer: node.layer, label });
+    const walk = (nodes, parentOpacity) => {
+        for (const { layer, children } of nodes) {
+            if (!isVisible(layer)) continue;
+            const opacity = parentOpacity * layer.opacity;
+            if (opacity <= 0) continue;
+            if (layer.kind === 'group') walk(children, opacity);
+            else if (layer.kind === 'labels') {
+                for (const label of layer.content || []) out.push({ layer, label, opacity });
             }
         }
     };
-    walk(tree, true);
+    walk(tree, 1);
     return out;
 }

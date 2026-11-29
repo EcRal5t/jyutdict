@@ -42,6 +42,12 @@ $tables = [
         PRIMARY KEY (`id`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
 
+    'dialect_map_clock' => "CREATE TABLE `dialect_map_clock` (
+        `name` VARCHAR(16) NOT NULL,
+        `seq` BIGINT UNSIGNED NOT NULL,
+        PRIMARY KEY (`name`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin",
+
     'dialect_map_layers' => "CREATE TABLE `dialect_map_layers` (
         `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
         `parent_id` INT UNSIGNED NULL,
@@ -195,6 +201,13 @@ foreach ($tables as $name => $sql) {
         $dbh->exec($sql);
     }
     $changes++;
+}
+
+// Preserve existing change cursors when upgrading an installed draft.
+if ($apply) {
+    $dbh->exec("INSERT IGNORE INTO `dialect_map_clock` (`name`, `seq`)
+        SELECT 'changes', COALESCE(MAX(`id`), 0) FROM `dialect_map_seq`");
+    $dbh->exec("INSERT IGNORE INTO `dialect_map_clock` (`name`, `seq`) VALUES ('locks', 0)");
 }
 
 // Columns added after the first release.

@@ -79,7 +79,7 @@ export class Basemap {
      * Draw lines for the z0 rectangle [x0, y0, x0 + TILE*2^z, ...] into ctx,
      * scaled by 1/2^z. `styleZ` picks visibility (defaults to z).
      */
-    renderInto(ctx, z, x, y, { styleZ = z, scale = 1 / (1 << z), ox = x * TILE * (1 << z), oy = y * TILE * (1 << z), size = TILE } = {}) {
+    renderInto(ctx, z, x, y, { styleZ = z, scale = 1 / (1 << z), ox = x * TILE * (1 << z), oy = y * TILE * (1 << z), size = TILE, enabled = this.enabled } = {}) {
         const span = size / scale;
         const bx0 = ox - 40;
         const by0 = oy - 40;
@@ -89,7 +89,7 @@ export class Basemap {
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         for (const style of BASEMAP_STYLES) {
-            if (!this.enabled.has(style.cls) || styleZ > style.maxZ) continue;
+            if (!enabled.has(style.cls) || styleZ > style.maxZ) continue;
             const data = this.classes.get(style.cls);
             if (!data) continue;
             const w = Math.max(style.min, style.width * scale);

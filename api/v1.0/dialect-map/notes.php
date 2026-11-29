@@ -76,8 +76,9 @@ function dialectMapNoteInsert(PDO $dbh, array $fields, $userId, $seq) {
 
 switch ($action) {
     case 'create':
-        $seq = dialectMapNextSeq($dbh);
+        $seq = dialectMapBeginChange($dbh);
         $id = dialectMapNoteInsert($dbh, dialectMapNoteFields($body), $userId, $seq);
+        $dbh->commit();
         outputJson(['ok' => true, 'id' => $id, 'seq' => $seq]);
 
     case 'import':
@@ -86,20 +87,18 @@ switch ($action) {
             outputJson(['error' => 'Import 1-500 notes at a time'], 400);
         }
         $rows = array_map('dialectMapNoteFields', array_values($list));
-        $seq = dialectMapNextSeq($dbh);
-        $dbh->beginTransaction();
+        $seq = dialectMapBeginChange($dbh);
         foreach ($rows as $fields) {
             dialectMapNoteInsert($dbh, $fields, $userId, $seq);
         }
-        $dbh->commit();
-        outputJson(['ok' => true, 'count' => count($rows), 'seq' => $seq]);
+        $dbh->commit();        outputJson(['ok' => true, 'count' => count($rows), 'seq' => $seq]);
 
     case 'update':
         $fields = dialectMapNoteFields($body, true);
         if (!$fields) {
             outputJson(['error' => 'Nothing to update'], 400);
         }
-        $seq = dialectMapNextSeq($dbh);
+        $seq = dialectMapBeginChange($dbh);
         $sets = implode(', ', array_map(fn($c) => "`{$c}` = ?", array_keys($fields)));
         $stmt = $dbh->prepare(
             "UPDATE `dialect_map_notes` SET {$sets}, `version` = `version` + 1, `updated_by` = ?, `updated_at` = NOW(), `changed_seq` = ?
@@ -109,21 +108,24 @@ switch ($action) {
         if ($stmt->rowCount() === 0) {
             outputJson(['error' => 'This note was changed by someone else; reload it first', 'code' => 'STALE_NOTE'], 409);
         }
+        $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
 
     case 'delete':
-        $seq = dialectMapNextSeq($dbh);
+        $seq = dialectMapBeginChange($dbh);
         $stmt = $dbh->prepare('UPDATE `dialect_map_notes` SET `deleted_at` = NOW(), `updated_by` = ?, `changed_seq` = ? WHERE `id` = ? AND `deleted_at` IS NULL');
         $stmt->execute([$userId, $seq, (int)($body['id'] ?? 0)]);
         if ($stmt->rowCount() === 0) {
             outputJson(['error' => 'Note not found'], 404);
         }
+        $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
 
     case 'label_styles':
         $classes = dialectMapCleanLabelStyles($body['classes'] ?? null);
-        $seq = dialectMapNextSeq($dbh);
+        $seq = dialectMapBeginChange($dbh);
         dialectMapSetMeta($dbh, 'label_styles', ['seq' => $seq, 'classes' => $classes]);
+        $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
 }
 

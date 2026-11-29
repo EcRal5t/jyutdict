@@ -36,7 +36,14 @@ export class TileStore {
         this.derived = new Map();
         this.queue = [];
         this.active = 0;
-        this.waiters = new Map();
+        this.loads = new AbortController();
+    }
+
+    dispose() {
+        this.loads.abort();
+        for (const job of this.queue.splice(0)) job.resolve(null);
+        for (const { img } of this.images.values()) img?.close?.();
+        this.images.clear();
     }
 
     static key(l, p, z, x, y) {
@@ -109,16 +116,21 @@ export class TileStore {
     }
 
     pump() {
-        while (this.active < MAX_PARALLEL && this.queue.length) {
+        while (!this.loads.signal.aborted && this.active < MAX_PARALLEL && this.queue.length) {
             const job = this.queue.shift();
             this.active++;
-            fetch(tileUrl(job.hash), { credentials: 'include' })
+            fetch(tileUrl(job.hash), { credentials: 'include', signal: this.loads.signal })
                 .then((r) => {
                     if (!r.ok) throw new Error(`tile ${r.status}`);
                     return r.blob();
                 })
                 .then((blob) => createImageBitmap(blob))
                 .then((img) => {
+                    if (this.loads.signal.aborted) {
+                        img.close?.();
+                        job.resolve(null);
+                        return;
+                    }
                     job.rec.img = img;
                     job.resolve(img);
                     this.onImageLoaded(job.hash);
@@ -126,8 +138,15 @@ export class TileStore {
                 .catch(() => {
                     job.rec.failed = true;
                     job.resolve(null);
+                    if (this.loads.signal.aborted) return;
+                    this.onImageLoaded(job.hash);
                     // Allow a retry later.
-                    setTimeout(() => this.images.delete(job.hash), 5000);
+                    setTimeout(() => {
+                        if (this.images.get(job.hash) === job.rec) {
+                            this.images.delete(job.hash);
+                            this.onImageLoaded(job.hash);
+                        }
+                    }, 5000);
                 })
                 .finally(() => {
                     this.active--;
@@ -169,7 +188,7 @@ export class TileStore {
         if (!hash) return { state: 'empty', src: null };
         const rec = this.image(hash);
         if (rec.img) return { state: 'ready', src: rec.img };
-        if (rec.failed) return { state: 'empty', src: null };
+        if (rec.failed) return { state: 'error', src: null };
         return { state: 'loading', src: null };
     }
 
@@ -254,7 +273,7 @@ export class TileStore {
         const hash = this.hash(l, p, z, x, y);
         if (hash) {
             const rec = this.image(hash);
-            if (!rec.img && !rec.failed) return false;
+            if (!rec.img) return false;
             base = rec.img;
         }
         const children = [];

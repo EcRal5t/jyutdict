@@ -78,6 +78,18 @@ $parseKey = function ($key) use ($maxX, $maxY) {
     return [$x, $y];
 };
 
+// Both accepted wire formats must resolve to the same base hash for each changed tile.
+$expectedByTile = [];
+foreach ($base as $key => $hash) {
+    [$x, $y] = $parseKey((string)$key);
+    $tileKey = "{$x},{$y}";
+    if (array_key_exists($tileKey, $expectedByTile) ||
+        ($hash !== null && $hash !== '' && !dialectMapIsHash($hash))) {
+        outputJson(['error' => 'Invalid base tile hash'], 400);
+    }
+    $expectedByTile[$tileKey] = $hash === '' ? null : $hash;
+}
+
 // Store blobs before taking any row locks.
 $changes = [];
 foreach ($_FILES as $field => $file) {
@@ -106,15 +118,12 @@ if (count($changes) > 64) {
 }
 // PHP silently drops files beyond max_file_uploads; every tile named in
 // `base` must have arrived, otherwise the client would mark it clean.
-foreach (array_keys($base) as $key) {
-    [$x, $y] = $parseKey((string)$key);
-    if (!isset($changes["{$x},{$y}"])) {
-        outputJson(['error' => "Tile {$x},{$y} missing from upload", 'code' => 'MISSING_TILES'], 400);
-    }
+if (array_diff_key($expectedByTile, $changes) || array_diff_key($changes, $expectedByTile)) {
+    outputJson(['error' => 'Every changed tile must match one base hash', 'code' => 'MISSING_TILES'], 400);
 }
 
 try {
-    $dbh->beginTransaction();
+    $seq = dialectMapBeginChange($dbh);
     $layer = dialectMapLayerRow($dbh, $layerId, true);
     if (!in_array($layer['kind'], ['paint', 'doubt'], true) && $plane === 0) {
         outputJson(['error' => 'This layer has no pixels'], 400);
@@ -127,10 +136,10 @@ try {
     // The lock makes conflicts unlikely; a mismatch means the client is stale
     // (e.g. the lock was taken over and given back meanwhile).
     $conflicts = [];
-    foreach ($changes as $key => [$x, $y]) {
+    foreach ($changes as $key => [$x, $y, $newHash]) {
         $current = dialectMapCurrentTileHash($dbh, $layerId, $plane, 0, $x, $y);
-        $expected = array_key_exists($key, $base) ? ($base[$key] === '' ? null : $base[$key]) : $current;
-        if ($expected !== $current) {
+        $expected = $expectedByTile[$key];
+        if ($expected !== $current && $newHash !== $current) {
             $conflicts[$key] = $current ?? '';
         }
     }
@@ -139,20 +148,23 @@ try {
         outputJson(['error' => 'Tiles changed on the server', 'code' => 'STALE_TILES', 'current' => $conflicts], 409);
     }
 
-    $seq = dialectMapNextSeq($dbh);
     $revisionId = dialectMapPaintRevision($dbh, $layerId, $userId, $sessionKey);
     $count = dialectMapApplyTiles($dbh, $layer, $plane, array_values($changes), $revisionId, $seq);
     dialectMapTouchLayer($dbh, $layerId, $seq);
-    $dbh->commit();
-
     $stmt = $dbh->prepare(
         "SELECT `plane`, `z`, `x`, `y`, `hash` FROM `dialect_map_tiles` WHERE `layer_id` = ? AND `changed_seq` = ?"
     );
     $stmt->execute([$layerId, $seq]);
     $written = [];
-    while ($row = $stmt->fetch(PDO::FETCH_NUM)) {
-        $written[] = [$layerId, (int)$row[0], (int)$row[1], (int)$row[2], (int)$row[3], $row[4]];
+    foreach ($changes as [$x, $y, $hash]) {
+        $written[] = [$layerId, $plane, 0, $x, $y, $hash ?? ''];
     }
+    while ($row = $stmt->fetch(PDO::FETCH_NUM)) {
+        if ((int)$row[1] !== 0) {
+            $written[] = [$layerId, (int)$row[0], (int)$row[1], (int)$row[2], (int)$row[3], $row[4]];
+        }
+    }
+    $dbh->commit();
     outputJson(['ok' => true, 'seq' => $seq, 'revision_id' => $revisionId, 'changed' => $count, 'tiles' => $written]);
 } catch (Throwable $error) {
     if ($dbh->inTransaction()) {

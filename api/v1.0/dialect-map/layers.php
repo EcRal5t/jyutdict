@@ -31,52 +31,6 @@ $body = dialectMapJsonBody();
 $action = (string)($body['action'] ?? '');
 $sessionKey = dialectMapSessionKey($body['session_key'] ?? null);
 
-function dialectMapLayersSiblings(PDO $dbh, $parentId, $excludeId = 0) {
-    $stmt = $dbh->prepare(
-        'SELECT `id` FROM `dialect_map_layers`
-         WHERE `deleted_at` IS NULL AND `id` <> ? AND ' . ($parentId === null ? '`parent_id` IS NULL' : '`parent_id` = ?') . '
-         ORDER BY `position`, `id`'
-    );
-    $stmt->execute($parentId === null ? [(int)$excludeId] : [(int)$excludeId, (int)$parentId]);
-    return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
-}
-
-/** Insert $layerId at $index among the parent's children and renumber. */
-function dialectMapLayersPlace(PDO $dbh, $layerId, $parentId, $index, $seq) {
-    $ids = dialectMapLayersSiblings($dbh, $parentId, $layerId);
-    $index = $index === null ? count($ids) : max(0, min(count($ids), (int)$index));
-    array_splice($ids, $index, 0, [(int)$layerId]);
-    $update = $dbh->prepare(
-        'UPDATE `dialect_map_layers` SET `parent_id` = ?, `position` = ?, `changed_seq` = ? WHERE `id` = ?'
-    );
-    foreach ($ids as $i => $id) {
-        $update->execute([$parentId, ($i + 1) * 10, $seq, $id]);
-    }
-}
-
-function dialectMapLayersParent(PDO $dbh, $parentId, $movingId = 0) {
-    if ($parentId === null || $parentId === '' || (int)$parentId === 0) {
-        return null;
-    }
-    $parent = dialectMapLayerRow($dbh, (int)$parentId);
-    if ($parent['kind'] !== 'group') {
-        outputJson(['error' => 'Parent must be a group'], 400);
-    }
-    // Refuse to move a group into its own subtree.
-    for ($p = $parent; $movingId && $p; ) {
-        if ((int)$p['id'] === (int)$movingId) {
-            outputJson(['error' => 'Cannot move a group into itself'], 400);
-        }
-        if ($p['parent_id'] === null) {
-            break;
-        }
-        $stmt = $dbh->prepare('SELECT * FROM `dialect_map_layers` WHERE `id` = ?');
-        $stmt->execute([(int)$p['parent_id']]);
-        $p = $stmt->fetch(PDO::FETCH_ASSOC);
-    }
-    return (int)$parent['id'];
-}
-
 try {
     if ($action === 'create') {
         $kind = (string)($body['kind'] ?? '');
@@ -84,31 +38,31 @@ try {
         if (!in_array($kind, ['group', 'paint', 'doubt', 'labels'], true) || $name === '' || mb_strlen($name) > 255) {
             outputJson(['error' => 'Invalid kind or name'], 400);
         }
-        $dbh->beginTransaction();
-        $parentId = dialectMapLayersParent($dbh, $body['parent_id'] ?? null);
-        $seq = dialectMapNextSeq($dbh);
+        $seq = dialectMapBeginChange($dbh);
+        $parentId = dialectMapLayerParent($dbh, $body['parent_id'] ?? null);
         $dbh->prepare(
             'INSERT INTO `dialect_map_layers` (`kind`, `name`, `blend_mode`, `content_json`, `created_by`, `changed_seq`)
              VALUES (?, ?, ?, ?, ?, ?)'
         )->execute([$kind, $name, $kind === 'group' ? 'pass-through' : 'normal', $kind === 'labels' ? '[]' : null, $userId, $seq]);
         $layerId = (int)$dbh->lastInsertId();
         dialectMapLayersPlace($dbh, $layerId, $parentId, $body['index'] ?? null, $seq);
-        dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'create', null, null, ['name' => $name, 'kind' => $kind]);
+        dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'create', null, null,
+            dialectMapLayerCheckpoint(dialectMapLayerRow($dbh, $layerId)));
         $dbh->prepare(
             'INSERT INTO `dialect_map_locks` (`layer_id`, `user_id`, `session_key`, `acquired_at`, `heartbeat_at`, `activity_at`)
              VALUES (?, ?, ?, NOW(), NOW(), NOW())'
         )->execute([$layerId, $userId, $sessionKey]);
+        dialectMapNextSeq($dbh, 'locks');
         $dbh->commit();
         outputJson(['ok' => true, 'layer' => dialectMapLayerOut(dialectMapLayerRow($dbh, $layerId)), 'seq' => $seq]);
     }
 
     if ($action === 'duplicate') {
-        $dbh->beginTransaction();
+        $seq = dialectMapBeginChange($dbh);
         $src = dialectMapLayerRow($dbh, (int)($body['layer_id'] ?? 0));
         if ($src['kind'] === 'group') {
             outputJson(['error' => 'Groups cannot be duplicated'], 400);
         }
-        $seq = dialectMapNextSeq($dbh);
         $name = mb_substr($src['name'] . ' 副本', 0, 255);
         $dbh->prepare(
             'INSERT INTO `dialect_map_layers` (`parent_id`, `kind`, `name`, `visible`, `opacity`, `blend_mode`, `has_mask`, `mask_default`,
@@ -127,17 +81,18 @@ try {
         $index = array_search((int)$src['id'], $siblings, true);
         dialectMapLayersPlace($dbh, $layerId, $src['parent_id'] === null ? null : (int)$src['parent_id'], $index === false ? null : $index + 1, $seq);
         dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'create', '複製自「' . $src['name'] . '」', null,
-            ['name' => $name, 'kind' => $src['kind'], 'copied_from' => (int)$src['id']]);
+            dialectMapLayerCheckpoint(dialectMapLayerRow($dbh, $layerId)) + ['copied_from' => (int)$src['id']]);
         $dbh->prepare(
             'INSERT INTO `dialect_map_locks` (`layer_id`, `user_id`, `session_key`, `acquired_at`, `heartbeat_at`, `activity_at`)
              VALUES (?, ?, ?, NOW(), NOW(), NOW())'
         )->execute([$layerId, $userId, $sessionKey]);
+        dialectMapNextSeq($dbh, 'locks');
         $dbh->commit();
         outputJson(['ok' => true, 'layer' => dialectMapLayerOut(dialectMapLayerRow($dbh, $layerId)), 'seq' => $seq]);
     }
 
     $layerId = (int)($body['layer_id'] ?? 0);
-    $dbh->beginTransaction();
+    $seq = dialectMapBeginChange($dbh);
     $layer = dialectMapLayerRow($dbh, $layerId, true);
     dialectMapRequireLock($dbh, $layerId, $userId, $sessionKey);
     $before = dialectMapLayerProps($layer);
@@ -210,7 +165,6 @@ try {
             $dbh->rollBack();
             outputJson(['ok' => true, 'layer' => dialectMapLayerOut($layer)]);
         }
-        $seq = dialectMapNextSeq($dbh);
         $set[] = '`changed_seq` = ?';
         $args[] = $seq;
         $args[] = $layerId;
@@ -220,23 +174,20 @@ try {
         if ($labelsAfter !== null) {
             dialectMapMetaRevision($dbh, $layerId, $userId, $sessionKey, 'labels', $labelsBefore, $labelsAfter, $message);
         }
-        if (dialectMapLayerProps($after) !== $before) {
-            dialectMapMetaRevision($dbh, $layerId, $userId, $sessionKey, 'meta', $before, dialectMapLayerProps($after), $message);
-        }
         if ($clearMask) {
+            $rev = dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'mask-clear', '刪除蒙版',
+                dialectMapLayerCheckpoint($layer), dialectMapLayerCheckpoint($after));
             $tiles = dialectMapLayerTiles($dbh, $layerId, 1);
-            if ($tiles) {
-                $rev = dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'mask-clear', '刪除蒙版');
-                dialectMapApplyTiles($dbh, $after, 1, array_map(fn($t) => [(int)$t['x'], (int)$t['y'], null], $tiles), $rev, $seq);
-            }
+            dialectMapApplyTiles($dbh, $after, 1, array_map(fn($t) => [(int)$t['x'], (int)$t['y'], null], $tiles), $rev, $seq);
+        } elseif (dialectMapLayerProps($after) !== $before) {
+            dialectMapMetaRevision($dbh, $layerId, $userId, $sessionKey, 'meta', $before, dialectMapLayerProps($after), $message);
         }
         $dbh->commit();
         outputJson(['ok' => true, 'layer' => dialectMapLayerOut(dialectMapLayerRow($dbh, $layerId)), 'seq' => $seq]);
     }
 
     if ($action === 'move') {
-        $parentId = dialectMapLayersParent($dbh, $body['parent_id'] ?? null, $layerId);
-        $seq = dialectMapNextSeq($dbh);
+        $parentId = dialectMapLayerParent($dbh, $body['parent_id'] ?? null, $layerId);
         if ($layer['parent_id'] !== null && (int)$layer['parent_id'] !== (int)$parentId) {
             // Close the gap in the old parent.
             $old = dialectMapLayersSiblings($dbh, (int)$layer['parent_id'], $layerId);
@@ -247,7 +198,7 @@ try {
         }
         dialectMapLayersPlace($dbh, $layerId, $parentId, $body['index'] ?? null, $seq);
         $after = dialectMapLayerProps(dialectMapLayerRow($dbh, $layerId));
-        dialectMapMetaRevision($dbh, $layerId, $userId, $sessionKey, 'meta', $before, $after);
+        dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'meta', '移動圖層', $before, $after);
         $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
     }
@@ -256,10 +207,10 @@ try {
         if ($layer['kind'] === 'group' && dialectMapLayersSiblings($dbh, $layerId)) {
             outputJson(['error' => 'Group is not empty'], 400);
         }
-        $seq = dialectMapNextSeq($dbh);
         $dbh->prepare('UPDATE `dialect_map_layers` SET `deleted_at` = NOW(), `deleted_by` = ?, `changed_seq` = ? WHERE `id` = ?')
             ->execute([$userId, $seq, $layerId]);
         $dbh->prepare('DELETE FROM `dialect_map_locks` WHERE `layer_id` = ?')->execute([$layerId]);
+        dialectMapNextSeq($dbh, 'locks');
         dialectMapCloseOpenRevisions($dbh, $layerId);
         dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'delete', null, $before, null);
         $dbh->commit();

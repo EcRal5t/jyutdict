@@ -80,15 +80,83 @@ function dialectMapHistoryTileAt(PDO $dbh, $layerId, $plane, $x, $y, $revId) {
     return $row ? $row[0] : null;
 }
 
-function dialectMapHistoryApply(PDO $dbh, array $layer, array $byPlane, $userId, $sessionKey, $kind, $message, $seq) {
-    $total = 0;
-    $rev = dialectMapCreateRevision($dbh, (int)$layer['id'], $userId, $sessionKey, $kind, $message);
-    foreach ($byPlane as $plane => $changes) {
-        if ($changes) {
-            $total += dialectMapApplyTiles($dbh, $layer, $plane, $changes, $rev, $seq);
+function dialectMapRevisionPart(array $rev, $side, $part) {
+    $data = json_decode((string)$rev['meta_' . $side], true);
+    if (!is_array($data)) {
+        return null;
+    }
+    if (($part === 'props' && $rev['kind'] === 'meta') || ($part === 'labels' && $rev['kind'] === 'labels')) {
+        return $data;
+    }
+    if ($part === 'props' && $side === 'before' && $rev['kind'] === 'delete') {
+        return $data;
+    }
+    return $data[$part] ?? null;
+}
+
+function dialectMapHistoryPartAt(PDO $dbh, $layerId, $revId, $part) {
+    // New checkpoints store both parts; older drafts recorded them separately.
+    foreach ([['<=', 'DESC', 'after'], ['>', 'ASC', 'before']] as [$op, $order, $side]) {
+        $stmt = $dbh->prepare(
+            "SELECT `kind`, `meta_{$side}` FROM `dialect_map_revisions`
+             WHERE `layer_id` = ? AND `id` {$op} ? AND `meta_{$side}` IS NOT NULL ORDER BY `id` {$order}"
+        );
+        $stmt->execute([$layerId, $revId]);
+        while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $value = dialectMapRevisionPart($row, $side, $part);
+            if ($value !== null) return $value;
         }
     }
-    return [$rev, $total];
+    return null;
+}
+
+/** Reverse the affected labels, keeping independent later edits and their relative order. */
+function dialectMapRevertLabels(array $current, array $before, array $after, array &$skipped) {
+    if ($current === $after) return $before;
+    $old = array_column($before, null, 'id');
+    $new = array_column($after, null, 'id');
+    $labels = array_column($current, null, 'id');
+    foreach (array_keys($old + $new) as $id) {
+        $previous = $old[$id] ?? null;
+        $written = $new[$id] ?? null;
+        if ($previous === $written) continue;
+        if (($labels[$id] ?? null) !== $written) {
+            $skipped[] = (string)$id;
+        } elseif ($previous === null) {
+            unset($labels[$id]);
+        } elseif ($written !== null) {
+            $labels[$id] = $previous;
+        } else {
+            $position = array_search($id, array_keys($old), true);
+            $labels = array_slice($labels, 0, $position, true) + [$id => $previous] + array_slice($labels, $position, null, true);
+        }
+    }
+    return array_values($labels);
+}
+
+function dialectMapHistoryWriteLayer(PDO $dbh, $layerId, array $checkpoint, array $previous, $seq) {
+    $p = $checkpoint['props'];
+    $parentId = dialectMapLayerParent($dbh, $p['parent_id'], $layerId);
+    if ($parentId !== $previous['parent_id'] || $p['position'] !== $previous['position']) {
+        $stmt = $dbh->prepare(
+            'SELECT COUNT(*) FROM `dialect_map_layers` WHERE `deleted_at` IS NULL AND `id` <> ?
+             AND `position` < ? AND `parent_id` <=> ?'
+        );
+        $stmt->execute([$layerId, $p['position'], $parentId]);
+        dialectMapLayersPlace($dbh, $layerId, $parentId, (int)$stmt->fetchColumn(), $seq);
+        $p['position'] = (int)dialectMapLayerRow($dbh, $layerId)['position'];
+    }
+    $dbh->prepare(
+        'UPDATE `dialect_map_layers` SET `name` = ?, `visible` = ?, `opacity` = ?, `blend_mode` = ?,
+            `has_mask` = ?, `mask_default` = ?, `note` = ?, `style_json` = ?, `parent_id` = ?,
+            `position` = ?, `content_json` = ?, `changed_seq` = ? WHERE `id` = ?'
+    )->execute([
+        $p['name'], $p['visible'], $p['opacity'], $p['blend_mode'], $p['has_mask'], $p['mask_default'],
+        $p['note'], $p['style'], $parentId, $p['position'],
+        isset($checkpoint['labels']) ? json_encode($checkpoint['labels'], JSON_UNESCAPED_UNICODE) : null,
+        $seq, $layerId,
+    ]);
+    return dialectMapLayerRow($dbh, $layerId);
 }
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -147,9 +215,15 @@ $action = (string)($body['action'] ?? '');
 
 try {
     if ($action === 'important') {
-        $row = dialectMapHistoryRevision($dbh, (int)($body['revision_id'] ?? 0));
-        $dbh->prepare('UPDATE `dialect_map_revisions` SET `important` = ? WHERE `id` = ?')
-            ->execute([!empty($body['important']) ? 1 : 0, (int)$row['id']]);
+        $dbh->beginTransaction();
+        $id = (int)($body['revision_id'] ?? 0);
+        $stmt = $dbh->prepare('SELECT `id` FROM `dialect_map_revisions` WHERE `id` = ? FOR UPDATE');
+        $stmt->execute([$id]);
+        if (!$stmt->fetchColumn()) outputJson(['error' => 'Revision not found'], 404);
+        $important = !empty($body['important']) ? 1 : 0;
+        $dbh->prepare('UPDATE `dialect_map_revisions` SET `important` = ?, `open` = IF(? = 1, 0, `open`) WHERE `id` = ?')
+            ->execute([$important, $important, $id]);
+        $dbh->commit();
         outputJson(['ok' => true]);
     }
 
@@ -181,12 +255,11 @@ try {
     }
 
     if ($action === 'undelete') {
+        $seq = dialectMapBeginChange($dbh);
         $row = dialectMapHistoryRevision($dbh, (int)($body['revision_id'] ?? 0));
         if ($row['kind'] !== 'delete' || $row['layer_deleted_at'] === null) {
             outputJson(['error' => 'Not a deletion of a currently deleted layer'], 400);
         }
-        $dbh->beginTransaction();
-        $seq = dialectMapNextSeq($dbh);
         $layerId = (int)$row['layer_id'];
         $stmt = $dbh->prepare('SELECT `parent_id` FROM `dialect_map_layers` WHERE `id` = ?');
         $stmt->execute([$layerId]);
@@ -202,105 +275,108 @@ try {
             ->execute([$parentId === null ? null : (int)$parentId, $seq, $layerId]);
         // Tile rows must be re-announced to clients that dropped the layer.
         $dbh->prepare('UPDATE `dialect_map_tiles` SET `changed_seq` = ? WHERE `layer_id` = ?')->execute([$seq, $layerId]);
-        dialectMapCreateRevision($dbh, $layerId, $userId, null, 'undelete');
+        dialectMapCreateRevision($dbh, $layerId, $userId, null, 'undelete', null, null,
+            dialectMapLayerCheckpoint(dialectMapLayerRow($dbh, $layerId)));
         $dbh->commit();
         outputJson(['ok' => true, 'seq' => $seq]);
     }
 
     if ($action === 'revert' || $action === 'restore_to') {
         $sessionKey = dialectMapSessionKey($body['session_key'] ?? null);
-        $row = dialectMapHistoryRevision($dbh, (int)($body['revision_id'] ?? 0));
-        $revId = (int)$row['id'];
-        $dbh->beginTransaction();
+        $revId = (int)($body['revision_id'] ?? 0);
+        $seq = dialectMapBeginChange($dbh);
+        // The same change clock also protects history from being compacted mid-read.
+        $row = dialectMapHistoryRevision($dbh, $revId);
         $layer = dialectMapLayerRow($dbh, (int)$row['layer_id'], true);
         $layerId = (int)$layer['id'];
         dialectMapRequireLock($dbh, $layerId, $userId, $sessionKey);
-        dialectMapCloseOpenRevisions($dbh, $layerId, $sessionKey);
-        $seq = dialectMapNextSeq($dbh);
-        $result = ['ok' => true, 'seq' => $seq, 'skipped' => []];
+        if ($action === 'restore_to' && $row['kind'] === 'delete') {
+            outputJson(['error' => 'Choose a revision when the layer was present'], 409);
+        }
+        $before = dialectMapLayerCheckpoint($layer);
+        $after = $before;
+        $byPlane = [0 => [], 1 => []];
+        $result = ['ok' => true, 'skipped' => [], 'skipped_fields' => [], 'skipped_labels' => [], 'changed' => 0];
 
         if ($action === 'revert') {
-            $label = '撤銷 #' . $revId;
-            if (in_array($row['kind'], ['meta', 'labels'], true)) {
-                $beforeMeta = json_decode((string)$row['meta_before'], true);
-                if ($row['kind'] === 'labels') {
-                    $current = json_decode($layer['content_json'] ?: '[]', true) ?: [];
-                    $dbh->prepare('UPDATE `dialect_map_layers` SET `content_json` = ?, `changed_seq` = ? WHERE `id` = ?')
-                        ->execute([json_encode($beforeMeta ?: [], JSON_UNESCAPED_UNICODE), $seq, $layerId]);
-                    dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'labels', $label, $current, $beforeMeta ?: []);
+            $message = '撤銷 #' . $revId;
+            $oldProps = dialectMapRevisionPart($row, 'before', 'props') ?? [];
+            $newProps = dialectMapRevisionPart($row, 'after', 'props') ?? [];
+            foreach ($oldProps as $key => $value) {
+                if (!array_key_exists($key, $before['props']) || !array_key_exists($key, $newProps) || $value === $newProps[$key]) continue;
+                if ($before['props'][$key] === $newProps[$key]) $after['props'][$key] = $value;
+                else $result['skipped_fields'][] = $key;
+            }
+            $oldLabels = dialectMapRevisionPart($row, 'before', 'labels');
+            $newLabels = dialectMapRevisionPart($row, 'after', 'labels');
+            if (isset($before['labels']) && $oldLabels !== null && $newLabels !== null) {
+                $after['labels'] = dialectMapRevertLabels($before['labels'], $oldLabels, $newLabels, $result['skipped_labels']);
+            }
+            $stmt = $dbh->prepare('SELECT `plane`, `x`, `y`, `old_hash`, `new_hash` FROM `dialect_map_tile_history` WHERE `revision_id` = ?');
+            $stmt->execute([$revId]);
+            foreach ($stmt->fetchAll(PDO::FETCH_NUM) as [$plane, $x, $y, $old, $new]) {
+                if (dialectMapCurrentTileHash($dbh, $layerId, $plane, 0, $x, $y) !== $new) {
+                    $result['skipped'][] = [(int)$plane, (int)$x, (int)$y];
                 } else {
-                    $props = dialectMapLayerProps($layer);
-                    $dbh->prepare(
-                        'UPDATE `dialect_map_layers` SET `name` = ?, `visible` = ?, `opacity` = ?, `blend_mode` = ?, `note` = ?, `style_json` = ?, `changed_seq` = ? WHERE `id` = ?'
-                    )->execute([
-                        $beforeMeta['name'], (int)$beforeMeta['visible'], (int)$beforeMeta['opacity'],
-                        $beforeMeta['blend_mode'], $beforeMeta['note'],
-                        array_key_exists('style', $beforeMeta) ? $beforeMeta['style'] : $layer['style_json'], $seq, $layerId,
-                    ]);
-                    dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'meta', $label, $props,
-                        dialectMapLayerProps(dialectMapLayerRow($dbh, $layerId)));
-                }
-            } else {
-                $stmt = $dbh->prepare('SELECT `plane`, `x`, `y`, `old_hash`, `new_hash` FROM `dialect_map_tile_history` WHERE `revision_id` = ?');
-                $stmt->execute([$revId]);
-                $byPlane = [0 => [], 1 => []];
-                foreach ($stmt->fetchAll(PDO::FETCH_NUM) as [$plane, $x, $y, $old, $new]) {
-                    $current = dialectMapCurrentTileHash($dbh, $layerId, (int)$plane, 0, (int)$x, (int)$y);
-                    if ($current !== $new) {
-                        // Changed again later; leave it rather than clobber newer work.
-                        $result['skipped'][] = [(int)$plane, (int)$x, (int)$y];
-                        continue;
-                    }
                     $byPlane[(int)$plane][] = [(int)$x, (int)$y, $old];
                 }
-                if ($byPlane[1] && !(int)$layer['has_mask']) {
-                    $dbh->prepare('UPDATE `dialect_map_layers` SET `has_mask` = 1 WHERE `id` = ?')->execute([$layerId]);
-                    $layer['has_mask'] = 1;
-                }
-                [$newRev, $count] = dialectMapHistoryApply($dbh, $layer, $byPlane, $userId, $sessionKey, 'revert', $label, $seq);
-                $result['revision_id'] = $newRev;
-                $result['changed'] = $count;
+            }
+            // An older draft's mask-clear record had no accompanying props.
+            if ($row['kind'] === 'mask-clear' && !$oldProps && $byPlane[1] && !$before['props']['has_mask']) {
+                $after['props']['has_mask'] = 1;
             }
         } else {
-            $label = '回到 #' . $revId . ' 之後的狀態';
+            $message = '回到 #' . $revId . ' 之後的狀態';
+            $historical = dialectMapHistoryPartAt($dbh, $layerId, $revId, 'props');
+            if ($historical !== null) $after['props'] = array_replace($before['props'], $historical);
+            if (isset($before['labels'])) {
+                $after['labels'] = dialectMapHistoryPartAt($dbh, $layerId, $revId, 'labels') ?? $before['labels'];
+            }
             $stmt = $dbh->prepare(
                 'SELECT DISTINCT `plane`, `x`, `y` FROM `dialect_map_tile_history` WHERE `layer_id` = ? AND `revision_id` > ?'
             );
             $stmt->execute([$layerId, $revId]);
-            $byPlane = [0 => [], 1 => []];
             foreach ($stmt->fetchAll(PDO::FETCH_NUM) as [$plane, $x, $y]) {
-                $byPlane[(int)$plane][] = [(int)$x, (int)$y, dialectMapHistoryTileAt($dbh, $layerId, $plane, $x, $y, $revId)];
-            }
-            if ($byPlane[1] && !(int)$layer['has_mask']) {
-                $dbh->prepare('UPDATE `dialect_map_layers` SET `has_mask` = 1 WHERE `id` = ?')->execute([$layerId]);
-                $layer['has_mask'] = 1;
-            }
-            [$newRev, $count] = dialectMapHistoryApply($dbh, $layer, $byPlane, $userId, $sessionKey, 'restore', $label, $seq);
-            $result['revision_id'] = $newRev;
-            $result['changed'] = $count;
-            if ($layer['kind'] === 'labels') {
-                $stmt = $dbh->prepare(
-                    "SELECT `meta_after` FROM `dialect_map_revisions` WHERE `layer_id` = ? AND `kind` = 'labels' AND `id` <= ? ORDER BY `id` DESC LIMIT 1"
-                );
-                $stmt->execute([$layerId, $revId]);
-                $at = $stmt->fetchColumn();
-                if ($at === false) {
-                    $stmt = $dbh->prepare(
-                        "SELECT `meta_before` FROM `dialect_map_revisions` WHERE `layer_id` = ? AND `kind` = 'labels' AND `id` > ? ORDER BY `id` ASC LIMIT 1"
-                    );
-                    $stmt->execute([$layerId, $revId]);
-                    $at = $stmt->fetchColumn();
-                }
-                if ($at !== false && $at !== null) {
-                    $current = json_decode($layer['content_json'] ?: '[]', true) ?: [];
-                    $dbh->prepare('UPDATE `dialect_map_layers` SET `content_json` = ? WHERE `id` = ?')->execute([$at, $layerId]);
-                    dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'labels', $label, $current, json_decode($at, true));
+                $hash = dialectMapHistoryTileAt($dbh, $layerId, $plane, $x, $y, $revId);
+                if (dialectMapCurrentTileHash($dbh, $layerId, $plane, 0, $x, $y) !== $hash) {
+                    $byPlane[(int)$plane][] = [(int)$x, (int)$y, $hash];
                 }
             }
         }
-        dialectMapTouchLayer($dbh, $layerId, $seq);
+
+        if ($action === 'revert' && $before['props']['has_mask'] && !$after['props']['has_mask']) {
+            // Disabling a mask would hide newer mask edits that survived the inverse.
+            $remaining = [];
+            foreach (dialectMapLayerTiles($dbh, $layerId, 1) as $tile) $remaining[$tile['x'] . ',' . $tile['y']] = true;
+            foreach ($byPlane[1] as [$x, $y, $hash]) {
+                if ($hash === null) unset($remaining["{$x},{$y}"]);
+                else $remaining["{$x},{$y}"] = true;
+            }
+            if ($remaining) {
+                $after['props']['has_mask'] = $before['props']['has_mask'];
+                $after['props']['mask_default'] = $before['props']['mask_default'];
+                $result['skipped_fields'][] = 'has_mask';
+            }
+        }
+
+        if ($before === $after && !$byPlane[0] && !$byPlane[1]) {
+            $dbh->rollBack();
+            outputJson($result);
+        }
+        dialectMapCloseOpenRevisions($dbh, $layerId, $sessionKey);
+        $updated = dialectMapHistoryWriteLayer($dbh, $layerId, $after, $before['props'], $seq);
+        $after = dialectMapLayerCheckpoint($updated);
+        $kind = $action === 'revert' ? 'revert' : 'restore';
+        $id = dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, $kind, $message, $before, $after);
+        foreach ($byPlane as $plane => $changes) {
+            if ($changes) $result['changed'] += dialectMapApplyTiles($dbh, $updated, $plane, $changes, $id, $seq);
+        }
+        if ($before['props']['mask_default'] !== $after['props']['mask_default']) {
+            $tiles = dialectMapLayerTiles($dbh, $layerId, 1);
+            dialectMapRebuildPyramid($dbh, $updated, 1, array_map(fn($t) => [(int)$t['x'], (int)$t['y']], $tiles), $seq);
+        }
         $dbh->commit();
-        outputJson($result);
+        outputJson($result + ['seq' => $seq, 'revision_id' => $id]);
     }
 
     outputJson(['error' => 'Unknown action'], 400);

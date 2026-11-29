@@ -54,6 +54,8 @@ async function openRevision(r) {
 const metaDiff = computed(() => {
     const d = detail.value;
     if (!d || !d.meta_before || !d.meta_after || d.revision.kind === 'labels') return [];
+    const before = d.meta_before.props ?? d.meta_before;
+    const after = d.meta_after.props ?? d.meta_after;
     const names = { name: '名稱', visible: '公開顯示', opacity: '不透明度', blend_mode: '混合模式', has_mask: '蒙版', mask_default: '蒙版預設', note: '備註', parent_id: '所屬組', position: '位置' };
     const fmt = (k, v) => {
         if (k === 'opacity') return `${Math.round(v / 10)}%`;
@@ -63,15 +65,18 @@ const metaDiff = computed(() => {
         return v ?? '';
     };
     return Object.keys(names)
-        .filter((k) => JSON.stringify(d.meta_before[k]) !== JSON.stringify(d.meta_after[k]))
-        .map((k) => ({ name: names[k], before: fmt(k, d.meta_before[k]), after: fmt(k, d.meta_after[k]) }));
+        .filter((k) => JSON.stringify(before[k]) !== JSON.stringify(after[k]))
+        .map((k) => ({ name: names[k], before: fmt(k, before[k]), after: fmt(k, after[k]) }));
 });
 
 const labelDiff = computed(() => {
     const d = detail.value;
-    if (!d || d.revision.kind !== 'labels') return null;
-    const before = new Map((d.meta_before || []).map((l) => [l.id, l]));
-    const after = new Map((d.meta_after || []).map((l) => [l.id, l]));
+    if (!d) return null;
+    const oldLabels = d.revision.kind === 'labels' ? d.meta_before : d.meta_before?.labels;
+    const newLabels = d.revision.kind === 'labels' ? d.meta_after : d.meta_after?.labels;
+    if (!oldLabels && !newLabels) return null;
+    const before = new Map((oldLabels || []).map((l) => [l.id, l]));
+    const after = new Map((newLabels || []).map((l) => [l.id, l]));
     const added = [...after.values()].filter((l) => !before.has(l.id));
     const removed = [...before.values()].filter((l) => !after.has(l.id));
     const changed = [...after.values()].filter((l) => before.has(l.id) && JSON.stringify(before.get(l.id)) !== JSON.stringify(l));
@@ -141,7 +146,7 @@ function act(payload) {
                     <template v-if="!detail.revision.layer_deleted">
                         <button type="button" class="px-2 py-1 text-xs border border-gray-400" title="只撤銷這一次修改，保留之後的修改"
                             @click="act({ action: 'revert', revision_id: detail.revision.id, layer_id: detail.revision.layer_id })">撤銷此次修改</button>
-                        <button type="button" class="px-2 py-1 text-xs border border-accent text-accent" title="把圖層恢復到這次修改之後的樣子"
+                        <button v-if="detail.revision.kind !== 'delete'" type="button" class="px-2 py-1 text-xs border border-accent text-accent" title="把圖層恢復到這次修改之後的樣子"
                             @click="act({ action: 'restore_to', revision_id: detail.revision.id, layer_id: detail.revision.layer_id })">恢復到此版本</button>
                     </template>
                     <button v-else-if="detail.revision.kind === 'delete'" type="button" class="px-2 py-1 text-xs border border-accent text-accent"

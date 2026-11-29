@@ -1,12 +1,13 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, toRaw, watch } from 'vue';
-import { RouterLink } from 'vue-router';
+import { onBeforeRouteLeave, RouterLink } from 'vue-router';
 import api from '@/api/dialectMap.js';
 import detailApi from '@/api/detail.js';
 import { MapEngine } from '@/dialect-map/engine.js';
 import { Session, createState, errMessage } from '@/dialect-map/session.js';
 import { createProjection } from '@/dialect-map/projection.js';
 import { BASEMAP_STYLES } from '@/dialect-map/basemap.js';
+import { buildLayerTree } from '@/dialect-map/compositor.js';
 import { DATA_BASE, LABEL_CLASSES, NOTE_KINDS, TILE } from '@/dialect-map/constants.js';
 import { setLabelStyles } from '@/dialect-map/labels.js';
 import { deltaE, haversineKm, ringsBBox } from '@/dialect-map/geometry.js';
@@ -142,17 +143,7 @@ function openRight(tab) {
 
 const tree = computed(() => {
     void state.treeVersion;
-    const layers = Object.values(state.layers);
-    const byParent = new Map();
-    for (const l of layers) {
-        const p = l.parent_id || 0;
-        if (!byParent.has(p)) byParent.set(p, []);
-        byParent.get(p).push(l);
-    }
-    const build = (pid) => (byParent.get(pid) || [])
-        .sort((a, b) => a.position - b.position || a.id - b.id)
-        .map((layer) => ({ layer: toRaw(layer), children: layer.kind === 'group' ? build(layer.id) : [] }));
-    return build(0);
+    return buildLayerTree(Object.values(state.layers).map(toRaw));
 });
 let rawTree = [];
 watch(tree, (t) => {
@@ -161,7 +152,9 @@ watch(tree, (t) => {
 }, { immediate: true });
 
 const activeLayer = computed(() => (activeId.value ? state.layers[activeId.value] : null));
-const activeHeld = computed(() => activeLayer.value && state.held.includes(activeLayer.value.id));
+const leaving = ref(false);
+const mayEditLayer = (id) => !leaving.value && state.held.includes(id) && !state.releasing.includes(id);
+const activeHeld = computed(() => activeLayer.value && mayEditLayer(activeLayer.value.id));
 const targetPlane = computed(() => (activeLayer.value?.has_mask && (editMask.value || activeLayer.value.kind === 'group') ? 1 : 0));
 
 watch(activeId, () => {
@@ -293,7 +286,7 @@ function makeHost() {
         isVisible: (layer) => !!layer.visible && !localHidden[layer.id],
         activeTarget: () => {
             const layer = activeLayer.value;
-            if (!layer || !state.held.includes(layer.id)) return null;
+            if (!layer || !mayEditLayer(layer.id)) return null;
             if (layer.kind === 'labels') return { layerId: layer.id, plane: 0, kind: 'labels' };
             if (layer.kind === 'group' && !layer.has_mask) return null;
             return { layerId: layer.id, plane: targetPlane.value, kind: layer.kind };
@@ -303,7 +296,7 @@ function makeHost() {
         notes: () => mapNotes.value,
         selectedNoteId: () => selectedNoteId.value,
         places: () => placesRaw.value,
-        canUndo: (edit) => state.held.includes(edit.layerId),
+        canUndo: (edit) => mayEditLayer(edit.layerId),
         setBrushSize: (v) => {
             tool.size = Math.max(2, Math.min(MAX_BRUSH, Math.round(v)));
         },
@@ -433,12 +426,28 @@ onMounted(async () => {
 onBeforeUnmount(() => {
     window.removeEventListener('keydown', onKey);
     window.removeEventListener('beforeunload', onBeforeUnload);
-    session.flush().catch(() => {}).finally(() => session.stop());
+    for (const timer of Object.values(labelTimers)) clearTimeout(timer);
+    session.stop();
     engine.value?.destroy();
 });
 
+onBeforeRouteLeave(async () => {
+    if (!session.hasPendingEdits()) return true;
+    leaving.value = true;
+    try {
+        await Promise.all(Object.keys(state.labelDirty).map((id) => saveLabelsNow(Number(id))));
+        await session.flush();
+        return true;
+    } catch (err) {
+        flash(errMessage(err));
+        return false;
+    } finally {
+        leaving.value = false;
+    }
+});
+
 function onBeforeUnload(e) {
-    if (session.pendingCount() || Object.keys(state.labelDirty).length) {
+    if (session.hasPendingEdits()) {
         session.save(null, true);
         e.preventDefault();
         e.returnValue = '';
@@ -487,7 +496,7 @@ async function call(fn, ok) {
     try {
         const res = await fn();
         if (ok) flash(ok);
-        await session.poll();
+        await session.poll(true);
         return res;
     } catch (err) {
         const code = err?.response?.data?.code;
@@ -495,7 +504,7 @@ async function call(fn, ok) {
         else if (code === 'LOCKED') flash('圖層正被他人編輯');
         else if (code === 'STALE_NOTE') {
             flash('這條資料剛被他人修改，已重新載入，請再改一次');
-            await session.poll().catch(() => {});
+            await session.poll(true);
         } else flash(errMessage(err));
         return null;
     }
@@ -507,14 +516,12 @@ async function lockLayer(layer, force = false) {
 }
 
 async function unlockLayer(layer) {
-    await saveLabelsNow(layer.id);
-    await call(() => session.release(layer.id), '已結束編輯');
+    await call(() => session.release(layer.id, saveLabelsNow), '已結束編輯');
 }
 
 async function createLayer(payload) {
     const res = await call(() => api.layers({ action: 'create', session_key: state.sessionKey, ...payload }), '已建立圖層');
     if (res?.layer) {
-        state.held = [...new Set([...state.held, res.layer.id])];
         activeId.value = res.layer.id;
     }
 }
@@ -543,18 +550,22 @@ function moveLayer(layer, { delta, parent_id: parentId, index }) {
 
 async function deleteLayer(layer, ask = true) {
     if (ask && !window.confirm(`刪除圖層「${layer.name}」？可在歷史中恢復。`)) return null;
-    await session.flush(layer.id).catch(() => {});
-    const res = await call(() => api.layers({ action: 'delete', session_key: state.sessionKey, layer_id: layer.id }), '已刪除圖層');
+    const res = await call(async () => {
+        await saveLabelsNow(layer.id);
+        await session.flush(layer.id);
+        return api.layers({ action: 'delete', session_key: state.sessionKey, layer_id: layer.id });
+    }, '已刪除圖層');
     if (res && activeId.value === layer.id) activeId.value = null;
     return res;
 }
 
 async function duplicateLayer(layer) {
-    await session.flush(layer.id).catch(() => {});
-    await saveLabelsNow(layer.id);
-    const res = await call(() => api.layers({ action: 'duplicate', session_key: state.sessionKey, layer_id: layer.id }), '已複製圖層');
+    const res = await call(async () => {
+        await saveLabelsNow(layer.id);
+        await session.flush(layer.id);
+        return api.layers({ action: 'duplicate', session_key: state.sessionKey, layer_id: layer.id });
+    }, '已複製圖層');
     if (res?.layer) {
-        state.held = [...new Set([...state.held, res.layer.id])];
         activeId.value = res.layer.id;
     }
 }
@@ -580,7 +591,7 @@ async function mergeDown(src, dst) {
         });
         await session.flush(dst.id);
         await call(() => api.historyAction({ action: 'commit', layer_id: dst.id, session_key: state.sessionKey, message: `合併「${src.name}」`, important: false }));
-        await deleteLayer(src, false);
+        if (!await deleteLayer(src, false)) return;
         activeId.value = dst.id;
         flash(`已合併 ${n} 個圖塊`);
     } catch (err) {
@@ -608,14 +619,16 @@ async function closeGaps(layer, radius, gain) {
 }
 
 function makeHostTarget(layer) {
-    if (!layer || !state.held.includes(layer.id) || layer.kind === 'labels' || layer.kind === 'group') return null;
+    if (!layer || !mayEditLayer(layer.id) || layer.kind === 'labels' || layer.kind === 'group') return null;
     return { layerId: layer.id, plane: layer.id === activeId.value ? targetPlane.value : 0, kind: layer.kind };
 }
 
 async function commitMessage(layer, message, important) {
-    await session.flush(layer.id).catch(() => {});
-    await saveLabelsNow(layer.id);
-    await call(() => api.historyAction({ action: 'commit', layer_id: layer.id, session_key: state.sessionKey, message, important }), '已記錄說明');
+    await call(async () => {
+        await saveLabelsNow(layer.id);
+        await session.flush(layer.id);
+        return api.historyAction({ action: 'commit', layer_id: layer.id, session_key: state.sessionKey, message, important });
+    }, '已記錄說明');
 }
 
 function toggleLocal(id) {
@@ -629,31 +642,53 @@ function cloneLabels(list) {
 }
 
 const labelTimers = {};
+const labelSaves = new Map();
+let labelVersion = 0;
+
 function setLabels(layerId, list) {
     const layer = state.layers[layerId];
     if (!layer) return;
     layer.content = list;
-    state.labelDirty[layerId] = true;
+    state.labelDirty[layerId] = ++labelVersion;
+    session.touch();
     engine.value?.requestRender();
     clearTimeout(labelTimers[layerId]);
-    labelTimers[layerId] = setTimeout(() => saveLabelsNow(layerId), 1200);
+    labelTimers[layerId] = setTimeout(() => {
+        saveLabelsNow(layerId).catch((err) => flash(`標籤保存失敗：${errMessage(err)}`));
+    }, 1200);
 }
 
-async function saveLabelsNow(layerId) {
+function saveLabelsNow(layerId) {
     clearTimeout(labelTimers[layerId]);
-    if (!state.labelDirty[layerId]) return;
-    const layer = state.layers[layerId];
-    if (!layer || !state.held.includes(layerId)) return;
-    try {
-        await api.layers({ action: 'update', session_key: state.sessionKey, layer_id: layerId, props: { content: cloneLabels(layer.content) } });
-        delete state.labelDirty[layerId];
+    if (labelSaves.has(layerId)) return labelSaves.get(layerId);
+    const pending = saveLabelChanges(layerId).finally(() => labelSaves.delete(layerId));
+    labelSaves.set(layerId, pending);
+    return pending;
+}
+
+async function saveLabelChanges(layerId) {
+    while (state.labelDirty[layerId]) {
+        const version = state.labelDirty[layerId];
+        const layer = state.layers[layerId];
+        if (!layer || !state.held.includes(layerId)) throw new Error('標籤尚未保存，請先取得編輯鎖');
+        const res = await api.layers({
+            action: 'update', session_key: state.sessionKey, layer_id: layerId,
+            props: { content: cloneLabels(layer.content) },
+        });
+        if (state.labelDirty[layerId] === version) {
+            const current = state.layers[layerId];
+            if (current && current.changed_seq <= res.layer.changed_seq) {
+                current.content = res.layer.content;
+                current.changed_seq = res.layer.changed_seq;
+            }
+            delete state.labelDirty[layerId];
+        }
         session.scheduleExport();
-    } catch (err) {
-        flash(`標籤保存失敗：${errMessage(err)}`);
     }
 }
 
 function commitLabels(layerId, before, after) {
+    if (!mayEditLayer(layerId)) return;
     setLabels(layerId, cloneLabels(after));
     engine.value.pushUndo({
         layerId,
@@ -665,7 +700,7 @@ function commitLabels(layerId, before, after) {
 
 function editLabels(layerId, fn) {
     const layer = state.layers[layerId];
-    if (!layer || !state.held.includes(layerId)) {
+    if (!layer || !mayEditLayer(layerId)) {
         flash('請先鎖定該標籤層');
         return false;
     }
@@ -698,7 +733,7 @@ function openLabelDialog(layer, label, x, y) {
         if (tool.name === 'labels') flash('請先選取並鎖定一個標籤層，再點擊地圖新增標籤');
         return;
     }
-    const editable = state.held.includes(layer.id);
+    const editable = mayEditLayer(layer.id);
     if (label) {
         labelDialog.value = {
             layerId: layer.id, id: label.id, editable, text: label.text, class: label.class, vertical: !!label.vertical, color: label.color || '#000000',
@@ -971,18 +1006,39 @@ function locateBBox([x0, y0, x1, y1]) {
 }
 
 async function historyAction(payload, done) {
-    if (['revert', 'restore_to'].includes(payload.action)) {
-        if (!state.held.includes(payload.layer_id)) {
+    const changesLayer = ['revert', 'restore_to'].includes(payload.action);
+    const id = payload.layer_id;
+    if (changesLayer) {
+        if (!mayEditLayer(id)) {
             flash('請先鎖定該圖層');
             return;
         }
         if (!window.confirm(payload.action === 'revert' ? '撤銷這次修改？' : '把圖層恢復到這個版本？之後的修改會被覆蓋（仍可從歷史找回）。')) return;
-        await session.flush(payload.layer_id).catch(() => {});
-        engine.value.store.dropLocal(payload.layer_id);
-        engine.value.forgetLayer(payload.layer_id);
+        state.releasing.push(id);
     }
-    const res = await call(() => api.historyAction({ ...payload, session_key: state.sessionKey }), '已完成');
-    if (res) done?.();
+    try {
+        const res = await call(async () => {
+            if (changesLayer) {
+                await saveLabelsNow(id);
+                await session.flush(id);
+            }
+            const result = await api.historyAction({ ...payload, session_key: state.sessionKey });
+            if (changesLayer) {
+                engine.value.store.dropLocal(id);
+                engine.value.forgetLayer(id);
+                engine.value.invalidateAll();
+                session.scheduleExport();
+            }
+            return result;
+        });
+        if (res) {
+            const skipped = (res.skipped?.length || 0) + (res.skipped_fields?.length || 0) + (res.skipped_labels?.length || 0);
+            flash(skipped ? `已完成，保留 ${skipped} 項後續修改` : '已完成');
+            done?.();
+        }
+    } finally {
+        if (changesLayer) state.releasing.splice(state.releasing.indexOf(id), 1);
+    }
 }
 
 // ---- selection & misc ---------------------------------------------------------
@@ -999,6 +1055,7 @@ function selectionCmd(cmd) {
 async function exportNow() {
     exportProgress.value = 0;
     try {
+        await Promise.all(Object.keys(state.labelDirty).map((id) => saveLabelsNow(Number(id))));
         await session.flush();
         await session.exportComposite((f) => (exportProgress.value = f));
         flash('公開圖已更新');

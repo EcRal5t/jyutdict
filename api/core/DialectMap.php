@@ -95,13 +95,33 @@ function dialectMapValidTilePng($bytes) {
     return $info && $info[0] === DIALECT_MAP_TILE && $info[1] === DIALECT_MAP_TILE && $info[2] === IMAGETYPE_PNG;
 }
 
-function dialectMapNextSeq(PDO $dbh) {
-    $dbh->exec('INSERT INTO `dialect_map_seq` () VALUES ()');
-    return (int)$dbh->lastInsertId();
+/** Each writer holds the same row until commit, so poll cursors cannot cross pending writes. */
+function dialectMapClock(PDO $dbh, $name, $forUpdate = false) {
+    $stmt = $dbh->prepare('SELECT `seq` FROM `dialect_map_clock` WHERE `name` = ?' . ($forUpdate ? ' FOR UPDATE' : ''));
+    $stmt->execute([$name]);
+    $seq = $stmt->fetchColumn();
+    if ($seq === false) {
+        throw new RuntimeException("Dialect map clock is not initialized: {$name}");
+    }
+    return (int)$seq;
 }
 
-function dialectMapCurrentSeq(PDO $dbh) {
-    return (int)$dbh->query('SELECT COALESCE(MAX(`id`), 0) FROM `dialect_map_seq`')->fetchColumn();
+function dialectMapNextSeq(PDO $dbh, $name = 'changes') {
+    if (!$dbh->inTransaction()) {
+        throw new LogicException('Dialect map changes require a transaction');
+    }
+    $dbh->prepare('UPDATE `dialect_map_clock` SET `seq` = `seq` + 1 WHERE `name` = ?')->execute([$name]);
+    return dialectMapClock($dbh, $name, true);
+}
+
+function dialectMapBeginChange(PDO $dbh) {
+    $dbh->beginTransaction();
+    return dialectMapNextSeq($dbh);
+}
+
+function dialectMapBeginSnapshot(PDO $dbh) {
+    $dbh->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+    $dbh->beginTransaction();
 }
 
 /** Latest sequence that changed anything drawn in the composite. */
@@ -194,6 +214,58 @@ function dialectMapLayerProps(array $row) {
         'parent_id' => $row['parent_id'] === null ? null : (int)$row['parent_id'],
         'position' => (int)$row['position'],
     ];
+}
+
+/** Layer checkpoint used by creation and historical changes. */
+function dialectMapLayerCheckpoint(array $layer) {
+    $data = ['props' => dialectMapLayerProps($layer)];
+    if ($layer['kind'] === 'labels') {
+        $data['labels'] = json_decode($layer['content_json'] ?: '[]', true) ?: [];
+    }
+    return $data;
+}
+
+function dialectMapLayersSiblings(PDO $dbh, $parentId, $excludeId = 0) {
+    $stmt = $dbh->prepare(
+        'SELECT `id` FROM `dialect_map_layers`
+         WHERE `deleted_at` IS NULL AND `id` <> ? AND ' . ($parentId === null ? '`parent_id` IS NULL' : '`parent_id` = ?') . '
+         ORDER BY `position`, `id`'
+    );
+    $stmt->execute($parentId === null ? [(int)$excludeId] : [(int)$excludeId, (int)$parentId]);
+    return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+}
+
+/** Insert $layerId at $index among the parent's children and renumber. */
+function dialectMapLayersPlace(PDO $dbh, $layerId, $parentId, $index, $seq) {
+    $ids = dialectMapLayersSiblings($dbh, $parentId, $layerId);
+    $index = $index === null ? count($ids) : max(0, min(count($ids), (int)$index));
+    array_splice($ids, $index, 0, [(int)$layerId]);
+    $update = $dbh->prepare(
+        'UPDATE `dialect_map_layers` SET `parent_id` = ?, `position` = ?, `changed_seq` = ? WHERE `id` = ?'
+    );
+    foreach ($ids as $i => $id) {
+        $update->execute([$parentId, ($i + 1) * 10, $seq, $id]);
+    }
+}
+
+function dialectMapLayerParent(PDO $dbh, $parentId, $movingId = 0) {
+    if ($parentId === null || $parentId === '' || (int)$parentId === 0) {
+        return null;
+    }
+    $parentId = (int)$parentId;
+    $seen = [(int)$movingId => true];
+    for ($id = $parentId; $id !== null; ) {
+        if (isset($seen[$id])) {
+            outputJson(['error' => 'Cannot move a group into its own subtree'], 409);
+        }
+        $seen[$id] = true;
+        $parent = dialectMapLayerRow($dbh, $id);
+        if ($parent['kind'] !== 'group') {
+            outputJson(['error' => 'Parent must be a group'], 409);
+        }
+        $id = $parent['parent_id'] === null ? null : (int)$parent['parent_id'];
+    }
+    return $parentId;
 }
 
 /** Validate a layer style: {hatch: {angle, spacing, width}} (spacing/width in screen px). */
@@ -421,23 +493,38 @@ function dialectMapNoteOut(array $row) {
 // Locks
 // ---------------------------------------------------------------------------
 
-function dialectMapLockIsLive(array $lock) {
-    $now = time();
-    return $now - strtotime($lock['heartbeat_at']) <= DIALECT_MAP_LOCK_HEARTBEAT_TTL
-        && $now - strtotime($lock['activity_at']) <= DIALECT_MAP_LOCK_IDLE_TTL;
+function dialectMapLockLiveSql($now = 'NOW()') {
+    $heartbeat = DIALECT_MAP_LOCK_HEARTBEAT_TTL;
+    $idle = DIALECT_MAP_LOCK_IDLE_TTL;
+    return "`heartbeat_at` >= {$now} - INTERVAL {$heartbeat} SECOND AND `activity_at` >= {$now} - INTERVAL {$idle} SECOND";
 }
 
-function dialectMapLiveLocks(PDO $dbh) {
+function dialectMapLayerLock(PDO $dbh, $layerId) {
+    $stmt = $dbh->prepare('SELECT *, (' . dialectMapLockLiveSql() . ') AS `live`
+        FROM `dialect_map_locks` WHERE `layer_id` = ? FOR UPDATE');
+    $stmt->execute([(int)$layerId]);
+    return $stmt->fetch(PDO::FETCH_ASSOC);
+}
+
+/** Version and visibility are read from one snapshot, including time-based expiry. */
+function dialectMapLockSnapshot(PDO $dbh) {
+    $ownsTransaction = !$dbh->inTransaction();
+    if ($ownsTransaction) {
+        dialectMapBeginSnapshot($dbh);
+    }
+    $clock = $dbh->query("SELECT `seq`, NOW(6) AS `observed`
+        FROM `dialect_map_clock` WHERE `name` = 'locks'")->fetch(PDO::FETCH_ASSOC);
+    if (!$clock) {
+        throw new RuntimeException('Dialect map lock clock is not initialized');
+    }
+    $observed = $dbh->quote($clock['observed']);
     $rows = $dbh->query(
         'SELECT l.*, u.`nickname`, u.`email` FROM `dialect_map_locks` AS l
-         LEFT JOIN `users` AS u ON u.`id` = l.`user_id`'
+         LEFT JOIN `users` AS u ON u.`id` = l.`user_id` WHERE ' . dialectMapLockLiveSql($observed)
     )->fetchAll(PDO::FETCH_ASSOC);
-    $out = [];
+    $locks = [];
     foreach ($rows as $row) {
-        if (!dialectMapLockIsLive($row)) {
-            continue;
-        }
-        $out[] = [
+        $locks[] = [
             'layer_id' => (int)$row['layer_id'],
             'user_id' => (int)$row['user_id'],
             'user_name' => dialectMapDisplayName($row),
@@ -447,7 +534,10 @@ function dialectMapLiveLocks(PDO $dbh) {
             'activity_at' => $row['activity_at'],
         ];
     }
-    return $out;
+    if ($ownsTransaction) {
+        $dbh->commit();
+    }
+    return ['locks' => $locks, 'lock_seq' => (int)$clock['seq'], 'lock_observed' => $clock['observed']];
 }
 
 function dialectMapDisplayName($row) {
@@ -461,11 +551,9 @@ function dialectMapDisplayName($row) {
 
 /** Ensure the caller's tab holds a live lock on the layer; refreshes activity. */
 function dialectMapRequireLock(PDO $dbh, $layerId, $userId, $sessionKey, $touchActivity = true) {
-    $stmt = $dbh->prepare('SELECT * FROM `dialect_map_locks` WHERE `layer_id` = ? FOR UPDATE');
-    $stmt->execute([(int)$layerId]);
-    $lock = $stmt->fetch(PDO::FETCH_ASSOC);
+    $lock = dialectMapLayerLock($dbh, $layerId);
     if (!$lock || (int)$lock['user_id'] !== (int)$userId || !hash_equals($lock['session_key'], $sessionKey)
-        || !dialectMapLockIsLive($lock)) {
+        || !$lock['live']) {
         if ($dbh->inTransaction()) {
             $dbh->rollBack();
         }
@@ -511,40 +599,34 @@ function dialectMapCreateRevision(PDO $dbh, $layerId, $userId, $sessionKey, $kin
  * Record a props/labels change, merging rapid successive edits (slider drags,
  * label nudges) from the same tab into one revision.
  */
+function dialectMapCoalescibleRevision(PDO $dbh, $layerId, $sessionKey, $kind) {
+    $stmt = $dbh->prepare(
+        'SELECT `id`, `session_key`, `kind`, `open`, `important`,
+            `created_at` >= NOW() - INTERVAL ' . DIALECT_MAP_REVISION_MERGE_WINDOW . ' SECOND AS recent
+         FROM `dialect_map_revisions` WHERE `layer_id` = ? ORDER BY `id` DESC LIMIT 1'
+    );
+    $stmt->execute([(int)$layerId]);
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    return $row && $row['kind'] === $kind && $row['session_key'] === $sessionKey
+        && $row['open'] && !$row['important'] && $row['recent'] ? (int)$row['id'] : null;
+}
+
 function dialectMapMetaRevision(PDO $dbh, $layerId, $userId, $sessionKey, $kind, $before, $after, $message = null) {
-    if ($message === null || $message === '') {
-        $stmt = $dbh->prepare(
-            'SELECT `id` FROM `dialect_map_revisions`
-             WHERE `layer_id` = ? AND `session_key` = ? AND `kind` = ? AND `open` = 1
-               AND `created_at` >= NOW() - INTERVAL ' . DIALECT_MAP_REVISION_MERGE_WINDOW . ' SECOND
-             ORDER BY `id` DESC LIMIT 1'
-        );
-        $stmt->execute([(int)$layerId, $sessionKey, $kind]);
-        $id = $stmt->fetchColumn();
-        if ($id !== false) {
-            $dbh->prepare('UPDATE `dialect_map_revisions` SET `meta_after` = ?, `updated_at` = NOW() WHERE `id` = ?')
-                ->execute([json_encode($after, JSON_UNESCAPED_UNICODE), (int)$id]);
-            return (int)$id;
-        }
+    if (($message === null || $message === '') && ($id = dialectMapCoalescibleRevision($dbh, $layerId, $sessionKey, $kind))) {
+        $dbh->prepare('UPDATE `dialect_map_revisions` SET `meta_after` = ?, `updated_at` = NOW() WHERE `id` = ?')
+            ->execute([json_encode($after, JSON_UNESCAPED_UNICODE), $id]);
+        return $id;
     }
     return dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, $kind, $message, $before, $after);
 }
 
-/** Reuse the tab's recent open paint revision so that autosaves merge. */
+/** Reuse an open paint revision only until another revision becomes a checkpoint. */
 function dialectMapPaintRevision(PDO $dbh, $layerId, $userId, $sessionKey) {
-    $stmt = $dbh->prepare(
-        'SELECT `id` FROM `dialect_map_revisions`
-         WHERE `layer_id` = ? AND `session_key` = ? AND `kind` = \'paint\' AND `open` = 1
-           AND `created_at` >= NOW() - INTERVAL ' . DIALECT_MAP_REVISION_MERGE_WINDOW . ' SECOND
-         ORDER BY `id` DESC LIMIT 1'
-    );
-    $stmt->execute([(int)$layerId, $sessionKey]);
-    $id = $stmt->fetchColumn();
-    if ($id !== false) {
-        $dbh->prepare('UPDATE `dialect_map_revisions` SET `updated_at` = NOW() WHERE `id` = ?')->execute([(int)$id]);
-        return (int)$id;
+    $id = dialectMapCoalescibleRevision($dbh, $layerId, $sessionKey, 'paint');
+    if ($id !== null) {
+        $dbh->prepare('UPDATE `dialect_map_revisions` SET `updated_at` = NOW() WHERE `id` = ?')->execute([$id]);
+        return $id;
     }
-    dialectMapCloseOpenRevisions($dbh, $layerId, $sessionKey);
     return dialectMapCreateRevision($dbh, $layerId, $userId, $sessionKey, 'paint');
 }
 
