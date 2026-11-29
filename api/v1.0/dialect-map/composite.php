@@ -3,7 +3,8 @@
  * Public composite image of the dialect map.
  *
  * GET  /api/v1.0/dialect-map/composite            latest PNG (public)
- * GET  /api/v1.0/dialect-map/composite?info=1     JSON {updated_at, width, height, url}
+ * GET  /api/v1.0/dialect-map/composite?info=1     JSON with the original URL and responsive previews
+ * GET  /api/v1.0/dialect-map/composite?v=<hash>&preview=1-960.webp  versioned preview
  * POST /api/v1.0/dialect-map/composite?action=start    {based_on_seq}  -> {upload_id}
  * POST /api/v1.0/dialect-map/composite?action=chunk&id=&index=   raw bytes (<= 4 MB)
  * POST /api/v1.0/dialect-map/composite?action=finish&id=
@@ -15,6 +16,7 @@
 require_once __DIR__ . '/../../core/db.php';
 require_once __DIR__ . '/../../core/helpers.php';
 require_once __DIR__ . '/../../core/DialectMap.php';
+require_once __DIR__ . '/../../core/DialectMapPreview.php';
 require_once __DIR__ . '/../../middleware/csrf.php';
 
 const DIALECT_MAP_COMPOSITE_CHUNK = 4 * 1024 * 1024;
@@ -22,23 +24,72 @@ const DIALECT_MAP_COMPOSITE_MAX = 64 * 1024 * 1024;
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 
-if ($method === 'GET') {
+if ($method === 'GET' || $method === 'HEAD') {
     $composite = dialectMapGetMeta($dbh, 'composite');
+    $hash = $composite['hash'] ?? null;
+    $originalUrl = '/api/v1.0/dialect-map/composite?v=' . substr((string)$hash, 0, 12);
+    $previewFormat = dialectMapPreviewFormat();
     if (isset($_GET['info'])) {
         header('Content-Type: application/json; charset=utf-8');
         header('Cache-Control: public, max-age=30');
+        if ($method === 'HEAD') exit;
         outputJson($composite ? [
             'updated_at' => $composite['updated_at'],
             'width' => DIALECT_MAP_COMPOSITE_W,
             'height' => DIALECT_MAP_COMPOSITE_H,
-            'url' => '/api/v1.0/dialect-map/composite?v=' . substr($composite['hash'], 0, 12),
+            'url' => $originalUrl,
+            'previews' => $previewFormat ? array_map(static function ($width) use ($hash, $previewFormat) {
+                return ['width' => $width, 'url' => dialectMapPreviewUrl($hash, $width, $previewFormat)];
+            }, DIALECT_MAP_PREVIEW_WIDTHS) : [],
+            'preview_type' => $previewFormat ? 'image/' . $previewFormat : null,
         ] : ['updated_at' => null]);
     }
-    if (!$composite || !is_file($path = dialectMapBlobPath($composite['hash']))) {
+
+    if (isset($_GET['preview'])) {
+        $version = $_GET['v'] ?? '';
+        $variant = $_GET['preview'];
+        if (!dialectMapIsHash($version) || !is_string($variant)
+            || !preg_match('/^' . DIALECT_MAP_PREVIEW_VERSION . '-([0-9]{3,4})\.(png|webp)\z/', $variant, $match)
+            || !in_array((int)$match[1], DIALECT_MAP_PREVIEW_WIDTHS, true)) {
+            header('Cache-Control: no-store');
+            header('Content-Type: application/json; charset=utf-8');
+            outputJson(['error' => 'Invalid composite preview'], 400);
+        }
+        $width = (int)$match[1];
+        $format = $match[2];
+        $path = dialectMapPreviewPath($version, $width, $format);
+        if (!is_file($path)) {
+            if ($version !== $hash) {
+                header('Cache-Control: no-store');
+                header('Content-Type: application/json; charset=utf-8');
+                outputJson(['error' => 'Composite preview not found'], 404);
+            }
+            if ($format !== $previewFormat || !is_file($original = dialectMapBlobPath($version))
+                || !dialectMapCreatePreview($original, $path, $width, $format)) {
+                // A preview is optional. Keep the original available during a cache or encoder failure.
+                header('Cache-Control: no-store');
+                header('Location: ' . $originalUrl, true, 302);
+                exit;
+            }
+        }
+        $etag = 'W/"' . $version . '-preview-' . $variant . '"';
+        header('Content-Type: image/' . $format);
+        header('Cache-Control: public, max-age=604800, immutable');
+        header('ETag: ' . $etag);
+        if (trim((string)($_SERVER['HTTP_IF_NONE_MATCH'] ?? '')) === $etag) {
+            http_response_code(304);
+            exit;
+        }
+        header('Content-Length: ' . filesize($path));
+        if ($method === 'GET') readfile($path);
+        exit;
+    }
+
+    if (!$composite || !is_file($path = dialectMapBlobPath($hash))) {
         header('Content-Type: application/json; charset=utf-8');
         outputJson(['error' => 'No composite has been published yet'], 404);
     }
-    $etag = '"' . $composite['hash'] . '"';
+    $etag = '"' . $hash . '"';
     header('Content-Type: image/png');
     header('ETag: ' . $etag);
     // The v parameter busts the browser cache; this endpoint always serves the current pin.
@@ -49,7 +100,7 @@ if ($method === 'GET') {
         exit;
     }
     header('Content-Length: ' . filesize($path));
-    readfile($path);
+    if ($method === 'GET') readfile($path);
     exit;
 }
 

@@ -6,8 +6,8 @@
  *    than N days are merged in consecutive runs within a layer, kind and day.
  *    Important revisions, structural revisions (create/delete/import/revert/
  *    restore/...) and anything within N days are kept as they are.
- * 2. Blob GC: tile/composite PNGs referenced by nothing (current tiles, tile
- *    history, the published composite) and older than one day are deleted.
+ * 2. Blob GC: tile/composite PNGs and composite previews
+ *    with no current reference and older than one day are deleted.
  * 3. Abandoned composite uploads older than one hour are removed.
  *
  * Usage:
@@ -149,7 +149,8 @@ if (is_dir($root)) {
     foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS)) as $file) {
         $name = $file->getFilename();
         if ($file->getMTime() >= $cutoff) continue;
-        if (preg_match('/^([0-9a-f]{40})\.png$/', $name, $m) || substr($name, -4) === '.tmp') {
+        if (preg_match('/^([0-9a-f]{40})(?:\.png|\.preview-v[0-9]+-[0-9]+\.(?:png|webp))\z/', $name, $m)
+            || substr($name, -4) === '.tmp') {
             $candidates[$file->getPathname()] = $m[1] ?? null;
         }
     }
