@@ -148,15 +148,18 @@ const submitForm = async () => {
     saving.value = true
     error.value = ''
     try {
+        let openData
         if (creating.value) await adminApi.createCatalogLocation(form.value)
         else {
             const payload = { ...form.value }
             if (!authStore.isAdmin) delete payload.is_visible
-            await adminApi.updateCatalogLocation(payload)
+            const response = await adminApi.updateCatalogLocation(payload)
+            openData = response.data?.open_data
         }
         articlesApi.clearArticleLocationCache()
         closeForm()
         await load()
+        if (openData?.status === 'error') error.value = openData.error
     } catch (e) {
         error.value = e.response?.data?.error || '儲存失敗'
     } finally {
@@ -166,8 +169,10 @@ const submitForm = async () => {
 
 const toggleVisible = async (item) => {
     try {
-        await adminApi.updateCatalogLocation({ id: item.id, is_visible: !item.is_visible })
+        const response = await adminApi.updateCatalogLocation({ id: item.id, is_visible: !item.is_visible })
         await load()
+        const openData = response.data?.open_data
+        if (openData?.status === 'error') error.value = openData.error
     } catch (e) {
         error.value = e.response?.data?.error || '切換顯示失敗'
     }

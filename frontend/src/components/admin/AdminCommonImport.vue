@@ -28,6 +28,7 @@ const selectedFile = shallowRef(null)
 const parsed = shallowRef(null)
 const transfer = shallowRef(null)
 const jobId = ref('')
+let publishedJobId = ''
 const targetMode = ref('existing')
 const areaId = ref('')
 const rebuildAfterPublish = ref(false)
@@ -58,7 +59,8 @@ const DEFAULT_IMPORT_CONFIG = {
 const freshImportConfig = () => ({ ...DEFAULT_IMPORT_CONFIG, ruleProfiles: [] })
 const config = reactive(freshImportConfig())
 const sourceDate = ref('')
-const stable = reactive({ detailed_name: '', sheet_author: '' })
+const stable = reactive({ detailed_name: '', sheet_author: '', cc_by_sa_4_0_consent: null })
+let selectedConsent = null
 const newArea = reactive({
     sheetname: '', first: '', second: '', third: '',
     longitude: 0, latitude: 0, color: '#CCCCCC',
@@ -67,6 +69,7 @@ const newArea = reactive({
 
 const locations = computed(() => metadata.value?.locations?.filter(area => !area.archived_at) || [])
 const canCreateLocation = computed(() => Boolean(metadata.value?.permissions?.can_create_location))
+const canEditCcConsent = computed(() => Boolean(metadata.value?.permissions?.can_edit_cc_consent))
 const forcePhonologyRebuild = computed(() => Boolean(metadata.value?.permissions?.force_phonology_rebuild))
 const selectedArea = computed(() =>
     locations.value.find(area => Number(area.id) === Number(areaId.value)) || null
@@ -227,10 +230,12 @@ function inferDate(filename) {
 
 function applySelectedArea() {
     const area = selectedArea.value
+    selectedConsent = area?.cc_by_sa_4_0_consent ?? null
     if (!area) return
     setRuleLocale([area.second, area.third].filter(Boolean).join('') || area.first)
     stable.detailed_name = area.detailed_name || ''
     stable.sheet_author = area.sheet_author || ''
+    stable.cc_by_sa_4_0_consent = selectedConsent
 }
 
 watch(areaId, applySelectedArea, { flush: 'sync' })
@@ -297,7 +302,7 @@ function chooseFile(event) {
     validationQuery.value = ''
     presetNotice.value = ''
     Object.assign(config, freshImportConfig())
-    Object.assign(stable, { detailed_name: '', sheet_author: '' })
+    Object.assign(stable, { detailed_name: '', sheet_author: '', cc_by_sa_4_0_consent: null })
     areaId.value = ''
     targetMode.value = 'existing'
     sourceDate.value = file ? inferDate(file.name) : ''
@@ -352,6 +357,18 @@ function importConfigPayload() {
     }
 }
 
+function stableMetadataPayload() {
+    const payload = {
+        detailed_name: stable.detailed_name,
+        sheet_author: stable.sheet_author,
+    }
+    if (targetMode.value === 'existing' && canEditCcConsent.value && stable.cc_by_sa_4_0_consent !== selectedConsent) {
+        payload.cc_by_sa_4_0_consent = stable.cc_by_sa_4_0_consent
+        payload.expected_cc_by_sa_4_0_consent = selectedConsent
+    }
+    return payload
+}
+
 async function parseWorkbook() {
     busy.value = true
     error.value = ''
@@ -392,7 +409,7 @@ async function parseWorkbook() {
             job.expected_chunk_count === transfer.value.chunks.length &&
             job.expected_row_count === result.stats.entry_count &&
             JSON.stringify(job.config || {}) === JSON.stringify(importConfigPayload()) &&
-            JSON.stringify(job.stable_metadata || {}) === JSON.stringify({ ...stable }) &&
+            JSON.stringify(job.stable_metadata || {}) === JSON.stringify(stableMetadataPayload()) &&
             JSON.stringify(job.new_area || null) === JSON.stringify(
                 targetMode.value === 'new' ? { ...newArea } : null
             )
@@ -453,46 +470,62 @@ async function publishWorkbook() {
     busy.value = true
     error.value = ''
     success.value = ''
+    let openDataError = ''
     try {
-        const createResponse = await adminApi.createCommonImport({
-            job_id: jobId.value,
-            area_id: targetMode.value === 'existing' ? Number(areaId.value) : null,
-            new_area: targetMode.value === 'new' ? { ...newArea } : null,
-            stable_metadata: { ...stable },
-            source_filename: selectedFile.value.name,
-            source_date: sourceDate.value,
-            source_sheet: parsed.value.sourceSheet,
-            converter_version: COMMON_CONVERTER_VERSION,
-            rule_profile: config.localeName,
-            rule_bundle_id: metadata.value.rule_bundle.id,
-            rule_bundle_hash: metadata.value.rule_bundle.payload_hash,
-            config: importConfigPayload(),
-            expected_chunk_count: transfer.value.chunks.length,
-            expected_row_count: parsed.value.stats.entry_count,
-            character_count: parsed.value.stats.character_count,
-            syllable_count: parsed.value.stats.syllable_count,
-            toneless_syllable_count: parsed.value.stats.toneless_syllable_count,
-            skipped_row_count: parsed.value.stats.skipped_row_count,
-            content_hash: transfer.value.contentHash,
-        })
-        const received = new Set()
-        if (createResponse.data.resumed !== false) {
-            const receivedResponse = await adminApi.getCommonImport({ job: jobId.value })
-            receivedResponse.data.chunks.forEach(chunk => received.add(chunk.chunk_no))
-        }
-        for (const chunk of transfer.value.chunks) {
-            if (received.has(chunk.number)) continue
-            progress.value = {
-                percent: Math.round(received.size / transfer.value.chunks.length * 80),
-                message: `正在上傳第 ${chunk.number + 1}/${transfer.value.chunks.length} 分塊`,
+        if (publishedJobId !== jobId.value) {
+            const createResponse = await adminApi.createCommonImport({
+                job_id: jobId.value,
+                area_id: targetMode.value === 'existing' ? Number(areaId.value) : null,
+                new_area: targetMode.value === 'new' ? { ...newArea } : null,
+                stable_metadata: stableMetadataPayload(),
+                source_filename: selectedFile.value.name,
+                source_date: sourceDate.value,
+                source_sheet: parsed.value.sourceSheet,
+                converter_version: COMMON_CONVERTER_VERSION,
+                rule_profile: config.localeName,
+                rule_bundle_id: metadata.value.rule_bundle.id,
+                rule_bundle_hash: metadata.value.rule_bundle.payload_hash,
+                config: importConfigPayload(),
+                expected_chunk_count: transfer.value.chunks.length,
+                expected_row_count: parsed.value.stats.entry_count,
+                character_count: parsed.value.stats.character_count,
+                syllable_count: parsed.value.stats.syllable_count,
+                toneless_syllable_count: parsed.value.stats.toneless_syllable_count,
+                skipped_row_count: parsed.value.stats.skipped_row_count,
+                content_hash: transfer.value.contentHash,
+            })
+            const received = new Set()
+            if (createResponse.data.resumed !== false) {
+                const receivedResponse = await adminApi.getCommonImport({ job: jobId.value })
+                receivedResponse.data.chunks.forEach(chunk => received.add(chunk.chunk_no))
             }
-            await uploadChunkWithRetry(createResponse.data.job.id, chunk)
-            received.add(chunk.number)
+            for (const chunk of transfer.value.chunks) {
+                if (received.has(chunk.number)) continue
+                progress.value = {
+                    percent: Math.round(received.size / transfer.value.chunks.length * 80),
+                    message: `正在上傳第 ${chunk.number + 1}/${transfer.value.chunks.length} 分塊`,
+                }
+                await uploadChunkWithRetry(createResponse.data.job.id, chunk)
+                received.add(chunk.number)
+            }
         }
         progress.value = { percent: 85, message: '正在原子發佈字表版本' }
         const publishResponse = await adminApi.publishCommonImport(jobId.value)
         const publication = publishResponse.data.publication
+        publishedJobId = jobId.value
         success.value = `已發佈 r${publication.release_no || ''}：${publication.entry_count} 行、${publication.character_count} 字。`
+        const openData = publication.open_data
+        if (openData?.status === 'error') openDataError = openData.error
+        if (openData?.status === 'committed') {
+            if (openData.action === 'marked_non_cc') {
+                success.value += ` 開放資料倉庫已標記保留所有權（${openData.commit}）。`
+            } else {
+                success.value += ` 開放資料倉庫已提交 ${openData.commit}（sheets/${openData.folder}）。`
+            }
+        } else if (openData?.status === 'unchanged') {
+            success.value += ' 開放資料倉庫內容無變動。'
+        }
+        if (openData?.pushed) success.value += ' 已推送至遠端倉庫。'
         if (rebuildAfterPublish.value || forcePhonologyRebuild.value) {
             progress.value = { percent: 90, message: '正在重建音系表' }
             const source = publication.content_hash === transfer.value.contentHash &&
@@ -511,8 +544,11 @@ async function publishWorkbook() {
         }
         progress.value = { percent: 100, message: '全部完成' }
         await load()
+        if (targetMode.value === 'existing') applySelectedArea()
+        if (openDataError) error.value = openDataError
     } catch (caught) {
         error.value = caught.response?.data?.error || caught.message || '發佈失敗；可再次按下發佈續傳'
+        if (openDataError) error.value += ` ${openDataError}`
     } finally {
         busy.value = false
     }
@@ -586,6 +622,16 @@ onMounted(load)
                         <input v-model.trim="config.localeName" required
                             class="mt-1 w-full border p-2 text-sm text-slate-800 dark:bg-slate-900 dark:text-slate-100"
                             @focus="localeProfileBeforeEdit = config.localeName" @change="syncEditedRuleLocale" />
+                    </label>
+                    <label v-if="targetMode === 'existing'" class="text-xs text-slate-500 sm:col-span-2">
+                        是否同意 CC BY-SA 4.0（開放資料倉庫）
+                        <span v-if="!canEditCcConsent" class="ml-1 text-slate-400">（僅管理員可變更）</span>
+                        <select v-model="stable.cc_by_sa_4_0_consent" :disabled="!canEditCcConsent"
+                            class="mt-1 w-full border p-2 text-sm text-slate-800 disabled:opacity-60 dark:bg-slate-900 dark:text-slate-100">
+                            <option :value="null">未登記</option>
+                            <option :value="true">同意</option>
+                            <option :value="false">不同意</option>
+                        </select>
                     </label>
                 </div>
                 <div class="border p-3 text-xs dark:border-slate-700">

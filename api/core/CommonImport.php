@@ -2,6 +2,8 @@
 /** Shared validation and publication helpers for browser-side common-sheet imports. */
 
 require_once __DIR__ . '/LocationMaintenance.php';
+require_once __DIR__ . '/EditorAreaAccess.php';
+require_once __DIR__ . '/OpenDataExport.php';
 
 const JYUTDICT_IMPORT_MAX_COMPRESSED_CHUNK = 1048576;
 const JYUTDICT_IMPORT_MAX_UNCOMPRESSED_CHUNK = 4194304;
@@ -330,11 +332,18 @@ function jyutdictCommonImportPublish(PDO $dbh, $jobId, $ownerId) {
     try {
         $job = jyutdictCommonImportGetJob($dbh, $jobId, $ownerId, true);
         if ($job['status'] === 'published') {
+            $release = $dbh->prepare('SELECT `release_no` FROM `common_releases` WHERE `id` = ?');
+            $release->execute([$job['published_release_id']]);
+            $releaseNo = $release->fetchColumn();
             $dbh->commit();
             return [
                 'already_published' => true,
                 'area_id' => $job['area_id'],
                 'release_id' => $job['published_release_id'],
+                'release_no' => $releaseNo === false ? null : (int)$releaseNo,
+                'entry_count' => $job['expected_row_count'],
+                'character_count' => $job['character_count'],
+                'open_data' => jyutdictOpenDataSyncAfterChange($dbh, $job['area_id']),
             ];
         }
         if (!in_array($job['status'], ['ready', 'receiving', 'failed'], true)) {
@@ -385,9 +394,32 @@ function jyutdictCommonImportPublish(PDO $dbh, $jobId, $ownerId) {
             $author = array_key_exists('sheet_author', $stable)
                 ? jyutdictCommonImportCleanText($stable['sheet_author'], 'sheet_author', 2000, true)
                 : $area['sheet_author'];
+            $currentConsent = jyutdictOpenDataNormalizeConsent($area['cc_by_sa_4_0_consent']);
+            $nextConsent = $currentConsent;
+            if (array_key_exists('cc_by_sa_4_0_consent', $stable)) {
+                $requested = $stable['cc_by_sa_4_0_consent'];
+                if ($requested !== null && !is_bool($requested)) {
+                    throw new RuntimeException('cc_by_sa_4_0_consent must be null or boolean');
+                }
+                if ($requested !== $currentConsent) {
+                    if (!array_key_exists('expected_cc_by_sa_4_0_consent', $stable) ||
+                        $stable['expected_cc_by_sa_4_0_consent'] !== $currentConsent) {
+                        throw new RuntimeException('CC BY-SA 4.0 consent changed; reload the location before publishing');
+                    }
+                    $roleStmt = $dbh->prepare("SELECT `role` FROM `users` WHERE `id` = ? LIMIT 1");
+                    $roleStmt->execute([$ownerId]);
+                    $ownerRole = (string)$roleStmt->fetchColumn();
+                    if (!jyutdictRoleHasAllAreaAccess($ownerRole)) {
+                        throw new RuntimeException('Only administrators may change CC BY-SA 4.0 consent');
+                    }
+                    $nextConsent = $requested;
+                }
+            }
             $dbh->prepare(
-                "UPDATE `i_area_list` SET `detailed_name` = ?, `sheet_author` = ? WHERE `id` = ?"
-            )->execute([$detailedName ?: null, $author ?: null, $areaId]);
+                "UPDATE `i_area_list`
+                 SET `detailed_name` = ?, `sheet_author` = ?, `cc_by_sa_4_0_consent` = ?
+                 WHERE `id` = ?"
+            )->execute([$detailedName ?: null, $author ?: null, $nextConsent === null ? null : (int)$nextConsent, $areaId]);
         }
 
         $parentReleaseId = $area['current_release_id'] === null ? null : (int)$area['current_release_id'];
@@ -468,6 +500,7 @@ function jyutdictCommonImportPublish(PDO $dbh, $jobId, $ownerId) {
             'character_count' => $snapshot['character_count'],
             'content_hash' => $snapshot['hash'],
             'location_name' => implode('', array_filter([$area['second'], $area['third']])) ?: (string)$area['first'],
+            'open_data' => jyutdictOpenDataSyncAfterChange($dbh, $areaId),
         ];
     } catch (Throwable $error) {
         if ($dbh->inTransaction()) {

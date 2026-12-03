@@ -25,6 +25,7 @@ function commonImportOutputError(Throwable $error) {
     if (stripos($message, 'not found') !== false) {
         $status = 404;
     } elseif (stripos($message, 'already') !== false ||
+              stripos($message, 'consent changed') !== false ||
               stripos($message, 'current state') !== false ||
               stripos($message, 'does not match') !== false) {
         $status = 409;
@@ -35,6 +36,7 @@ function commonImportOutputError(Throwable $error) {
 function commonImportCatalog(PDO $dbh, $userId, $role) {
     $rows = $dbh->query(
         "SELECT a.`id`, a.`first`, a.`second`, a.`third`, a.`detailed_name`, a.`sheet_author`,
+                a.`cc_by_sa_4_0_consent`,
                 a.`sheetname`, a.`color`, a.`current_release_id`, a.`current_phonology_id`,
                 a.`is_visible`, a.`archived_at`,
                 r.`release_no`, r.`source_filename`, r.`source_date`, r.`source_sheet`,
@@ -61,6 +63,9 @@ function commonImportCatalog(PDO $dbh, $userId, $role) {
         ] as $field) {
             $row[$field] = $row[$field] === null ? null : (int)$row[$field];
         }
+        $row['cc_by_sa_4_0_consent'] = $row['cc_by_sa_4_0_consent'] === null
+            ? null
+            : ((int)$row['cc_by_sa_4_0_consent'] === 1);
     }
     unset($row);
     return $rows;
@@ -173,6 +178,7 @@ try {
             'saved_configs' => commonImportSavedConfigs($dbh, $currentUserId, $editableIds),
             'permissions' => [
                 'can_create_location' => jyutdictRoleHasAllAreaAccess($currentUserRole),
+                'can_edit_cc_consent' => jyutdictRoleHasAllAreaAccess($currentUserRole),
                 'force_phonology_rebuild' => $currentUserRole === 'editor',
             ],
             'rule_bundle' => [
@@ -224,15 +230,20 @@ try {
         $areaId = isset($input['area_id']) && $input['area_id'] !== ''
             ? (int)$input['area_id'] : null;
         $newArea = $input['new_area'] ?? null;
+        $existingAreaConsent = null;
         if ($areaId !== null) {
             jyutdictRequireEditableArea($dbh, $currentUserId, $currentUserRole, $areaId);
             $stmt = $dbh->prepare(
-                "SELECT COUNT(*) FROM `i_area_list` WHERE `id` = ? AND `archived_at` IS NULL"
+                "SELECT `cc_by_sa_4_0_consent` FROM `i_area_list` WHERE `id` = ? AND `archived_at` IS NULL LIMIT 1"
             );
             $stmt->execute([$areaId]);
-            if ((int)$stmt->fetchColumn() === 0) {
+            $areaRow = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$areaRow) {
                 throw new RuntimeException('Target location not found');
             }
+            $existingAreaConsent = $areaRow['cc_by_sa_4_0_consent'] === null
+                ? null
+                : ((int)$areaRow['cc_by_sa_4_0_consent'] === 1);
             $newArea = null;
         } elseif (!is_array($newArea)) {
             throw new RuntimeException('Choose an existing location or supply new location metadata');
@@ -328,6 +339,27 @@ try {
                 true
             );
         }
+        if (array_key_exists('cc_by_sa_4_0_consent', $stable)) {
+            $requestedConsent = $stable['cc_by_sa_4_0_consent'];
+            if ($requestedConsent !== null && !is_bool($requestedConsent)) {
+                throw new RuntimeException('cc_by_sa_4_0_consent must be null or boolean');
+            }
+            $expected = $stable['expected_cc_by_sa_4_0_consent'] ?? null;
+            if ($expected !== null && !is_bool($expected)) {
+                throw new RuntimeException('expected_cc_by_sa_4_0_consent must be null or boolean');
+            }
+            if ($areaId === null || !jyutdictRoleHasAllAreaAccess($currentUserRole)) {
+                if ($areaId !== null && $requestedConsent !== $existingAreaConsent) {
+                    outputJson(['error' => 'Only administrators may change CC BY-SA 4.0 consent'], 403);
+                }
+                unset($stable['cc_by_sa_4_0_consent'], $stable['expected_cc_by_sa_4_0_consent']);
+            } elseif ($requestedConsent !== $existingAreaConsent &&
+                (!array_key_exists('expected_cc_by_sa_4_0_consent', $stable) || $expected !== $existingAreaConsent)) {
+                outputJson(['error' => 'CC BY-SA 4.0 consent changed; reload the location before publishing'], 409);
+            }
+        } else {
+            unset($stable['expected_cc_by_sa_4_0_consent']);
+        }
         $configJson = json_encode($config, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         $newAreaJson = $newArea === null ? null :
             json_encode($newArea, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
@@ -357,7 +389,7 @@ try {
             if ((string)$error->getCode() === '23000') {
                 $existing = jyutdictCommonImportGetJob($dbh, $jobId, $currentUserId);
                 $matches = hash_equals($existing['content_hash_hex'], $contentHash) &&
-                    $existing['area_id'] === $areaId &&
+                    ($existing['area_id'] === $areaId || ($areaId === null && $newAreaJson !== null)) &&
                     $existing['rule_bundle_id'] === $bundleId &&
                     $existing['source_filename'] === $sourceFilename &&
                     $existing['source_date'] === $sourceDate &&

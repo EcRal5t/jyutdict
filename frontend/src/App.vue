@@ -373,8 +373,8 @@ const externalLinks = [
                 <a href="https://jyutjam.org" class="hover:text-accent transition-colors">嶺南粵音</a>
                 <a href="https://jyutdict.org" class="hover:text-accent transition-colors">泛粵大典</a>
                 開發組 |
-                <a href="https://github.com/EcRal5t/jyutdict" class="hover:text-accent transition-colors">網站依 MIT 開放</a>
-                ，數據保留所有權
+                <a href="https://github.com/EcRal5t/jyutdict" class="hover:text-accent transition-colors">網站依 MIT 開放</a>，部分字表依
+                <a href="https://github.com/JyutdictEB/JyutdictOpenData" target="_blank" rel="noopener noreferrer" class="hover:text-accent transition-colors">CC BY-SA 4.0 開放</a>，其餘數據保留所有權
             </p>
         </footer>
     </div>

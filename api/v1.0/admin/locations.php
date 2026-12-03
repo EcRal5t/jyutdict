@@ -8,6 +8,7 @@ require_once __DIR__ . '/../../core/helpers.php';
 require_once __DIR__ . '/../../core/LocationMaintenance.php';
 require_once __DIR__ . '/../../core/LocationArticleIdentity.php';
 require_once __DIR__ . '/../../core/EditorAreaAccess.php';
+require_once __DIR__ . '/../../core/OpenDataExport.php';
 require_once __DIR__ . '/../../middleware/auth.php';
 require_once __DIR__ . '/../../middleware/role.php';
 require_once __DIR__ . '/../../middleware/csrf.php';
@@ -196,7 +197,9 @@ try {
         $after = jyutdictMaintenanceGetArea($dbh, $areaId);
         jyutdictMaintenanceAudit($dbh, $currentUserId, $requestId, $action, 'success', $areaId, $sheetname, $before, $after);
         $dbh->commit();
-        outputJson(['success' => true, 'location' => $after]);
+        $openData = $isVisible || $before['is_visible'] || $oldName !== $newName
+            ? jyutdictOpenDataSyncAfterChange($dbh, $areaId) : null;
+        outputJson(['success' => true, 'location' => $after, 'open_data' => $openData]);
     }
 
     if ($method === 'PUT') {
