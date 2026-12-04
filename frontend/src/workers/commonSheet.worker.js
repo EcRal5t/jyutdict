@@ -49,6 +49,7 @@ function readWorkbook(buffer, config, requestId) {
         type: 'array',
         dense: true,
         cellFormula: true,
+        sheetStubs: true,
         cellNF: false,
         cellText: false,
         cellDates: false,
@@ -70,41 +71,30 @@ function readWorkbook(buffer, config, requestId) {
         throw new Error('欄位設定必須使用 A 至 IV 範圍內的 Excel 欄名')
     }
     const startRow = Math.max(2, Number(config.startRow || 2)) - 1
-    const missingFormulaCache = []
-    const formulaErrors = []
-    for (let row = startRow; row <= range.e.r; row += 1) {
-        for (const column of mappedColumns) {
-            const cell = getDenseCell(sheet, row, column)
-            if (!cell) continue
-            if (cell.f && (cell.v === undefined || cell.v === null)) {
-                missingFormulaCache.push(XLSX.utils.encode_cell({ r: row, c: column }))
-            }
-            if (cell.t === 'e') formulaErrors.push(XLSX.utils.encode_cell({ r: row, c: column }))
-        }
-        if (missingFormulaCache.length >= 20 || formulaErrors.length >= 20) break
-    }
-    if (missingFormulaCache.length) {
-        throw new Error(`公式缺少快取值：${missingFormulaCache.join('、')}。請先用 Excel/LibreOffice 重新計算並儲存。`)
-    }
-    if (formulaErrors.length) {
-        throw new Error(`映射欄含公式錯誤：${formulaErrors.join('、')}`)
-    }
-
+    const diagnostics = []
     postProgress(requestId, 'workbook', 25, `正在抽取「${sheetName}」`)
     const rows = Array.from({ length: rowCount }, (_, row) => {
         const values = []
+        if (row < startRow) return values
+        let invalidRow = false
         for (const column of mappedColumns) {
             const cell = getDenseCell(sheet, row, column)
-            values[column] = !cell || cell.v === undefined || cell.v === null
-                ? ''
-                : String(cell.v)
+            const issue = cell?.f && cell.v == null ? '公式缺少快取值'
+                : cell?.t === 'e' ? '儲存格含錯誤值' : ''
+            if (issue) {
+                const address = XLSX.utils.encode_cell({ r: row, c: column })
+                diagnostics.push({ row: row + 1, message: `${address} ${issue}；已略過` })
+                invalidRow = true
+            }
+            values[column] = cell?.v == null ? '' : String(cell.v)
         }
-        return values
+        return invalidRow ? [] : values
     })
     return {
         rows,
         sheetName,
         sheetNames: workbook.SheetNames,
+        diagnostics,
         warning: selection.warning,
     }
 }
@@ -130,13 +120,15 @@ self.onmessage = event => {
                 ...config,
                 sheetName: workbook.sheetName,
             }, ruleBundle)
-            if (workbook.warning) converted.warnings.unshift(workbook.warning)
+            const diagnostics = [...workbook.diagnostics, ...converted.diagnostics].sort((a, b) => a.row - b.row)
+            if (workbook.warning) diagnostics.unshift({ row: 0, message: workbook.warning })
             postProgress(requestId, 'convert', 100, '轉換完成')
             self.postMessage({
                 type: 'result',
                 requestId,
                 result: {
                     ...converted,
+                    diagnostics,
                     sourceSheet: workbook.sheetName,
                     sheetNames: workbook.sheetNames,
                 },

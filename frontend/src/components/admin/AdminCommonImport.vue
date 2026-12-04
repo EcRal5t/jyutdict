@@ -25,9 +25,12 @@ const error = ref('')
 const success = ref('')
 const progress = ref({ percent: 0, message: '' })
 const selectedFile = shallowRef(null)
+let workbookSnapshot = null
 const parsed = shallowRef(null)
+const previewSettings = shallowRef(null)
 const transfer = shallowRef(null)
 const jobId = ref('')
+let jobManifestSignature = ''
 let publishedJobId = ''
 const targetMode = ref('existing')
 const areaId = ref('')
@@ -105,6 +108,15 @@ const validationPreview = computed(() => {
     })
     return { rows: matches.slice(0, 100), total: matches.length, limit: 100 }
 })
+const conversionOutput = computed(() => {
+    const diagnostics = parsed.value?.diagnostics || []
+    return diagnostics.map(({ message }) => message).join('\n')
+})
+const maxWorkbookBytes = computed(() => metadata.value?.limits?.max_xlsx_bytes || 20971520)
+const previewIsStale = computed(() => previewSettings.value && (
+    previewSettings.value.file !== selectedFile.value ||
+    JSON.stringify(previewSettings.value.config) !== JSON.stringify(importConfigPayload())
+))
 
 function inferLocaleName(filename) {
     let stem = String(filename || '').split(/[\\/]/).pop().replace(/\.xlsx$/i, '').trim()
@@ -228,17 +240,17 @@ function inferDate(filename) {
     return ''
 }
 
-function applySelectedArea() {
+function applySelectedArea(updateRuleLocale = true) {
     const area = selectedArea.value
     selectedConsent = area?.cc_by_sa_4_0_consent ?? null
     if (!area) return
-    setRuleLocale([area.second, area.third].filter(Boolean).join('') || area.first)
+    if (updateRuleLocale) setRuleLocale([area.second, area.third].filter(Boolean).join('') || area.first)
     stable.detailed_name = area.detailed_name || ''
     stable.sheet_author = area.sheet_author || ''
     stable.cc_by_sa_4_0_consent = selectedConsent
 }
 
-watch(areaId, applySelectedArea, { flush: 'sync' })
+watch(areaId, () => applySelectedArea(), { flush: 'sync' })
 
 function applyRuleBundleResponse(response) {
     if (response.status === 304) {
@@ -292,8 +304,14 @@ async function load() {
 
 function chooseFile(event) {
     const file = event.target.files?.[0] || null
+    event.target.value = ''
     selectedFile.value = file
+    // Capture the on-disk version before Excel can save over it while the form is being filled in.
+    workbookSnapshot = file && /\.xlsx$/i.test(file.name) && file.size <= maxWorkbookBytes.value
+        ? file.arrayBuffer().catch(() => null)
+        : null
     parsed.value = null
+    previewSettings.value = null
     transfer.value = null
     jobId.value = ''
     success.value = ''
@@ -337,7 +355,7 @@ function validateBeforeParse() {
     const file = selectedFile.value
     if (!file) throw new Error('請選擇 .xlsx 字表')
     if (!/\.xlsx$/i.test(file.name)) throw new Error('目前只接受 .xlsx 活頁簿')
-    if (file.size > (metadata.value?.limits?.max_xlsx_bytes || 20971520)) {
+    if (file.size > maxWorkbookBytes.value) {
         throw new Error('活頁簿超過 20 MB 上限')
     }
     if (!config.localeName.trim()) throw new Error('請填寫規則地點名')
@@ -369,55 +387,99 @@ function stableMetadataPayload() {
     return payload
 }
 
+function importManifest(settings, result, prepared) {
+    return {
+        area_id: targetMode.value === 'existing' && areaId.value ? Number(areaId.value) : null,
+        new_area: targetMode.value === 'new' ? { ...newArea } : null,
+        stable_metadata: stableMetadataPayload(),
+        source_filename: settings.file.name,
+        source_date: sourceDate.value,
+        source_sheet: result.sourceSheet,
+        converter_version: COMMON_CONVERTER_VERSION,
+        rule_profile: settings.config.localeName,
+        rule_bundle_id: settings.bundleId,
+        rule_bundle_hash: settings.bundleHash,
+        config: settings.config,
+        expected_chunk_count: prepared.chunks.length,
+        expected_row_count: result.stats.entry_count,
+        character_count: result.stats.character_count,
+        syllable_count: result.stats.syllable_count,
+        toneless_syllable_count: result.stats.toneless_syllable_count,
+        skipped_row_count: result.stats.skipped_row_count,
+        content_hash: prepared.contentHash,
+    }
+}
+
+function selectImportJob(manifest) {
+    const signature = JSON.stringify(manifest)
+    if (jobId.value && signature === jobManifestSignature) return
+
+    const fields = Object.entries(manifest)
+    const resumable = metadata.value?.jobs?.find(job =>
+        !['published', 'aborted'].includes(job.status) &&
+        fields.every(([key, value]) => JSON.stringify(job[key]) === JSON.stringify(value))
+    )
+    jobId.value = resumable?.id || crypto.randomUUID()
+    jobManifestSignature = signature
+    return resumable
+}
+
 async function parseWorkbook() {
+    if (busy.value) return
     busy.value = true
     error.value = ''
     success.value = ''
     parsed.value = null
+    previewSettings.value = null
     transfer.value = null
+    jobId.value = ''
     try {
         validateBeforeParse()
+        progress.value = { percent: 0, message: '正在讀取活頁簿' }
+        const file = selectedFile.value
+        let snapshot = await workbookSnapshot
+        if (snapshot === null) {
+            try {
+                snapshot = await file.arrayBuffer()
+                workbookSnapshot = Promise.resolve(snapshot)
+            } catch (caught) {
+                throw new Error('無法讀取活頁簿。請等 Excel 儲存完成後重新選擇，或選擇另存的副本。', { cause: caught })
+            }
+        }
         progress.value = { percent: 0, message: '正在檢查最新轉寫規則' }
         const activeRuleBundle = await refreshRuleBundle()
-        const buffer = await selectedFile.value.arrayBuffer()
+        const importConfig = importConfigPayload()
+        const buffer = snapshot.slice(0)
         const result = await runCommonWorker('parse-workbook', {
             buffer,
-            config: importConfigPayload(),
+            config: importConfig,
             ruleBundle: activeRuleBundle.payload,
         }, {
             transfer: [buffer],
             onProgress: value => { progress.value = value },
         })
-        if (!result.rows.length) throw new Error('轉換後沒有可發佈的讀音')
         parsed.value = result
-        config.sheetName = result.sourceSheet
+        if (JSON.stringify(importConfig) === JSON.stringify(importConfigPayload())) {
+            config.sheetName = result.sourceSheet
+        }
+        const settings = {
+            file,
+            config: { ...importConfig, sheetName: result.sourceSheet },
+            bundleId: activeRuleBundle.id,
+            bundleHash: activeRuleBundle.payload_hash,
+        }
+        previewSettings.value = settings
+        success.value = `已解析工作表「${result.sourceSheet}」。`
+        if (!result.rows.length) return
         progress.value = { percent: 100, message: '正在準備斷點上傳資料' }
         transfer.value = await prepareImportTransfer(
             result.rows,
             metadata.value?.limits?.recommended_chunk_rows || 750,
-            metadata.value?.limits?.max_compressed_chunk_bytes || 1048576
+            metadata.value?.limits?.max_compressed_chunk_bytes || 1048576,
+            metadata.value?.limits?.max_uncompressed_chunk_bytes || 4194304
         )
-        const resumable = metadata.value.jobs?.find(job =>
-            job.content_hash === transfer.value.contentHash &&
-            !['published', 'aborted'].includes(job.status) &&
-            (targetMode.value !== 'existing' || Number(job.area_id) === Number(areaId.value)) &&
-            job.source_filename === selectedFile.value.name &&
-            job.source_date === sourceDate.value &&
-            job.source_sheet === result.sourceSheet &&
-            job.rule_bundle_id === metadata.value.rule_bundle.id &&
-            job.rule_profile === config.localeName &&
-            job.expected_chunk_count === transfer.value.chunks.length &&
-            job.expected_row_count === result.stats.entry_count &&
-            JSON.stringify(job.config || {}) === JSON.stringify(importConfigPayload()) &&
-            JSON.stringify(job.stable_metadata || {}) === JSON.stringify(stableMetadataPayload()) &&
-            JSON.stringify(job.new_area || null) === JSON.stringify(
-                targetMode.value === 'new' ? { ...newArea } : null
-            )
-        )
-        jobId.value = resumable?.id || crypto.randomUUID()
-        success.value = resumable
-            ? `已找到相同內容的未完成任務，將從 ${resumable.received_chunk_count}/${resumable.expected_chunk_count} 分塊續傳。`
-            : `已解析工作表「${result.sourceSheet}」。原始 Excel 尚未離開瀏覽器。`
+        const resumable = selectImportJob(importManifest(settings, result, transfer.value))
+        if (resumable) success.value = `已找到相同內容的未完成任務，將從 ${resumable.received_chunk_count}/${resumable.expected_chunk_count} 分塊續傳。`
     } catch (caught) {
         error.value = caught.message || '轉換失敗'
     } finally {
@@ -458,7 +520,7 @@ async function uploadChunkWithRetry(job, chunk) {
 }
 
 async function publishWorkbook() {
-    if (!parsed.value || !transfer.value) return
+    if (busy.value || previewIsStale.value || !previewSettings.value || !parsed.value || !transfer.value) return
     if (!sourceDate.value) {
         error.value = '檔名未能解析版本日期，請先人工填寫'
         return
@@ -470,39 +532,25 @@ async function publishWorkbook() {
     busy.value = true
     error.value = ''
     success.value = ''
+    const result = parsed.value
+    const prepared = transfer.value
+    const rebuild = rebuildAfterPublish.value || forcePhonologyRebuild.value
     let openDataError = ''
     try {
-        if (publishedJobId !== jobId.value) {
-            const createResponse = await adminApi.createCommonImport({
-                job_id: jobId.value,
-                area_id: targetMode.value === 'existing' ? Number(areaId.value) : null,
-                new_area: targetMode.value === 'new' ? { ...newArea } : null,
-                stable_metadata: stableMetadataPayload(),
-                source_filename: selectedFile.value.name,
-                source_date: sourceDate.value,
-                source_sheet: parsed.value.sourceSheet,
-                converter_version: COMMON_CONVERTER_VERSION,
-                rule_profile: config.localeName,
-                rule_bundle_id: metadata.value.rule_bundle.id,
-                rule_bundle_hash: metadata.value.rule_bundle.payload_hash,
-                config: importConfigPayload(),
-                expected_chunk_count: transfer.value.chunks.length,
-                expected_row_count: parsed.value.stats.entry_count,
-                character_count: parsed.value.stats.character_count,
-                syllable_count: parsed.value.stats.syllable_count,
-                toneless_syllable_count: parsed.value.stats.toneless_syllable_count,
-                skipped_row_count: parsed.value.stats.skipped_row_count,
-                content_hash: transfer.value.contentHash,
-            })
+        const manifest = importManifest(previewSettings.value, result, prepared)
+        if (!jobId.value || publishedJobId !== jobId.value) selectImportJob(manifest)
+        const currentJobId = jobId.value
+        if (publishedJobId !== currentJobId) {
+            const createResponse = await adminApi.createCommonImport({ job_id: currentJobId, ...manifest })
             const received = new Set()
             if (createResponse.data.resumed !== false) {
-                const receivedResponse = await adminApi.getCommonImport({ job: jobId.value })
+                const receivedResponse = await adminApi.getCommonImport({ job: currentJobId })
                 receivedResponse.data.chunks.forEach(chunk => received.add(chunk.chunk_no))
             }
-            for (const chunk of transfer.value.chunks) {
+            for (const chunk of prepared.chunks) {
                 if (received.has(chunk.number)) continue
                 progress.value = {
-                    percent: Math.round(received.size / transfer.value.chunks.length * 80),
+                    percent: Math.round(received.size / prepared.chunks.length * 80),
                     message: `正在上傳第 ${chunk.number + 1}/${transfer.value.chunks.length} 分塊`,
                 }
                 await uploadChunkWithRetry(createResponse.data.job.id, chunk)
@@ -510,9 +558,9 @@ async function publishWorkbook() {
             }
         }
         progress.value = { percent: 85, message: '正在原子發佈字表版本' }
-        const publishResponse = await adminApi.publishCommonImport(jobId.value)
+        const publishResponse = await adminApi.publishCommonImport(currentJobId)
         const publication = publishResponse.data.publication
-        publishedJobId = jobId.value
+        publishedJobId = currentJobId
         success.value = `已發佈 r${publication.release_no || ''}：${publication.entry_count} 行、${publication.character_count} 字。`
         const openData = publication.open_data
         if (openData?.status === 'error') openDataError = openData.error
@@ -526,25 +574,25 @@ async function publishWorkbook() {
             success.value += ' 開放資料倉庫內容無變動。'
         }
         if (openData?.pushed) success.value += ' 已推送至遠端倉庫。'
-        if (rebuildAfterPublish.value || forcePhonologyRebuild.value) {
+        if (rebuild) {
             progress.value = { percent: 90, message: '正在重建音系表' }
-            const source = publication.content_hash === transfer.value.contentHash &&
-                publication.entry_count === parsed.value.rows.length && typeof publication.location_name === 'string'
+            const source = publication.content_hash === prepared.contentHash &&
+                publication.entry_count === result.rows.length && typeof publication.location_name === 'string'
                 ? {
                     area: { id: publication.area_id, current_release_id: publication.release_id, name: publication.location_name },
-                    entries: [...parsed.value.rows]
+                    entries: [...result.rows]
                         .sort((a, b) => a.display_order - b.display_order || a.row_no - b.row_no)
                         .map(({ chara, initial, nuclei, coda, tone, note }) => ({ chara, initial, nuclei, coda, tone, note })),
                 }
                 : null
             await rebuildLocationPhonology(publication.area_id, value => {
                 progress.value = { percent: 90, message: value.message }
-            }, jobId.value, source)
+            }, currentJobId, source)
             success.value += ' 音系四表亦已重建。'
         }
         progress.value = { percent: 100, message: '全部完成' }
         await load()
-        if (targetMode.value === 'existing') applySelectedArea()
+        if (targetMode.value === 'existing') applySelectedArea(false)
         if (openDataError) error.value = openDataError
     } catch (caught) {
         error.value = caught.response?.data?.error || caught.message || '發佈失敗；可再次按下發佈續傳'
@@ -561,10 +609,6 @@ onMounted(load)
     <section class="space-y-5">
         <div class="border-l-4 border-accent bg-white/80 dark:bg-slate-800/80 p-4 shadow-[4px_4px_0_rgba(0,0,0,0.06)]">
             <h2 class="font-bold text-slate-800 dark:text-slate-100">整表導入</h2>
-            <p class="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                Excel 只在本機瀏覽器解析；發往伺服器的是已驗證、壓縮且可斷點續傳的統一資料行。
-                公式欄只讀取活頁簿內的快取結果。
-            </p>
         </div>
 
         <p v-if="error" class="border-l-4 border-red-500 bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">{{ error }}</p>
@@ -575,10 +619,15 @@ onMounted(load)
         </div>
 
         <div v-if="!loading" class="grid grid-cols-1 gap-5 xl:grid-cols-2">
-            <form class="space-y-4 border border-slate-200 bg-white/80 p-4 dark:border-slate-700 dark:bg-slate-800/80" @submit.prevent="parseWorkbook">
+            <form :inert="busy" class="space-y-4 border border-slate-200 bg-white/80 p-4 dark:border-slate-700 dark:bg-slate-800/80" @submit.prevent="parseWorkbook">
                 <h3 class="border-l-4 border-accent pl-2 text-sm font-bold">1　檔案與地點</h3>
-                <input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                    class="block w-full border-2 border-slate-200 p-2 text-sm dark:border-slate-700 dark:bg-slate-900" @change="chooseFile" />
+                <label class="flex items-center gap-2 border-2 border-slate-200 p-2 text-sm focus-within:border-accent dark:border-slate-700 dark:bg-slate-900"
+                    :class="busy ? 'opacity-50' : 'cursor-pointer'">
+                    <input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                        :disabled="busy" class="sr-only" aria-label="選擇字表" @change="chooseFile" />
+                    <span class="shrink-0 border px-2 py-1">選擇檔案</span>
+                    <span class="truncate">{{ selectedFile?.name }}</span>
+                </label>
                 <p v-if="presetNotice" class="border-l-2 border-emerald-500 bg-emerald-50 px-3 py-2 text-xs leading-relaxed text-emerald-800 dark:bg-emerald-950/20 dark:text-emerald-300">
                     {{ presetNotice }}
                 </p>
@@ -600,7 +649,7 @@ onMounted(load)
                     <input v-model.number="newArea.longitude" type="number" step="any" placeholder="經度" class="border p-2 text-sm dark:bg-slate-900" />
                     <input v-model.number="newArea.latitude" type="number" step="any" placeholder="緯度" class="border p-2 text-sm dark:bg-slate-900" />
                     <label class="col-span-2 grid gap-1 text-xs text-slate-500 dark:text-slate-400">
-                        是否同意 CC BY-SA 4.0（內部資料）
+                        是否同意 CC BY-SA 4.0
                         <select v-model="newArea.cc_by_sa_4_0_consent" class="border p-2 text-sm text-slate-800 dark:bg-slate-900 dark:text-slate-100">
                             <option :value="null">未登記</option>
                             <option :value="true">同意</option>
@@ -637,7 +686,7 @@ onMounted(load)
                 <div class="border p-3 text-xs dark:border-slate-700">
                     <div class="flex items-center justify-between gap-2">
                         <label class="font-bold">
-                            啟用規則組（首項負責聲調）
+                            啟用規則組
                             <span v-if="config.ignoreNormalization" class="ml-1 font-normal text-slate-400">（無視正則化時不套用）</span>
                         </label>
                         <button type="button" class="border px-2 py-1 text-slate-500 hover:border-accent hover:text-accent" @click="resetRuleProfiles">
@@ -665,17 +714,17 @@ onMounted(load)
                         </select>
                         <button type="button" class="border border-l-0 px-2" @click="addRuleProfile">加入</button>
                     </div>
-                    <p class="mt-2 text-slate-400">此列表及順序會隨本次導入配置保存；舊配置首次載入時使用地點組、0、1、999。</p>
+                    <p class="mt-2 text-slate-400">此列表及順序會隨本次導入配置保存。</p>
                 </div>
 
                 <h3 class="border-l-4 border-accent pl-2 text-sm font-bold">2　Excel 欄位</h3>
                 <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
                     <label class="text-xs text-slate-500">工作表<input v-model.trim="config.sheetName" placeholder="留空則自動選擇主表" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
-                    <label class="text-xs text-slate-500">字頭 -c<input v-model.trim="config.charColumn" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
-                    <label class="text-xs text-slate-500">J++ -p<input v-model.trim="config.pronColumns" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
-                    <label class="text-xs text-slate-500">次音 -P<input v-model.trim="config.secondaryPronColumns" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
-                    <label class="text-xs text-slate-500">IPA -I<input v-model.trim="config.ipaColumns" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
-                    <label class="text-xs text-slate-500">釋義 -m<input v-model.trim="config.meaningColumns" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
+                    <label class="text-xs text-slate-500">字頭<input v-model.trim="config.charColumn" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
+                    <label class="text-xs text-slate-500">J++<input v-model.trim="config.pronColumns" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
+                    <label class="text-xs text-slate-500">次音<input v-model.trim="config.secondaryPronColumns" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
+                    <label class="text-xs text-slate-500">IPA<input v-model.trim="config.ipaColumns" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
+                    <label class="text-xs text-slate-500">釋義<input v-model.trim="config.meaningColumns" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
                     <label class="text-xs text-slate-500">首個資料行<input v-model.number="config.startRow" min="2" type="number" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
                     <label class="text-xs text-slate-500">又音分隔符<input v-model="config.separator" maxlength="4" class="mt-1 w-full border p-2 text-sm dark:bg-slate-900" /></label>
                 </div>
@@ -683,13 +732,13 @@ onMounted(load)
                     <label class="flex items-center gap-2">簡繁策略
                         <select v-model="config.s2tMode" class="border p-1 dark:bg-slate-900">
                             <option value="legacy">舊版自動簡轉繁</option>
-                            <option value="off">不轉換（--no-s2t）</option>
+                            <option value="off">不轉換</option>
                         </select>
                     </label>
-                    <label><input v-model="config.keepS2tCollision" type="checkbox" :disabled="config.s2tMode !== 'legacy'" /> 簡轉繁碰撞時保留簡體（--keep-s2t）</label>
-                    <label><input v-model="config.convertMeanings" type="checkbox" /> 釋義轉繁體（--cc-mean）</label>
-                    <label><input v-model="config.removeRedundantMeaning" type="checkbox" /> 單音字刪除釋義（-RM）</label>
-                    <label><input v-model="config.sortPronunciations" type="checkbox" /> 讀音排序（--sort-pron）</label>
+                    <label><input v-model="config.keepS2tCollision" type="checkbox" :disabled="config.s2tMode !== 'legacy'" /> 簡轉繁碰撞時保留簡體</label>
+                    <label><input v-model="config.convertMeanings" type="checkbox" /> 釋義轉繁體</label>
+                    <label><input v-model="config.removeRedundantMeaning" type="checkbox" /> 單音字刪除釋義</label>
+                    <label><input v-model="config.sortPronunciations" type="checkbox" /> 讀音排序</label>
                     <label><input v-model="config.ignoreNormalization" type="checkbox" /> 無視正則化</label>
                 </div>
                 <button :disabled="busy || !selectedFile" class="w-full bg-accent px-4 py-2 text-sm font-bold text-white disabled:opacity-40">解析並預覽</button>
@@ -708,11 +757,8 @@ onMounted(load)
                             <div class="border p-2"><dt class="text-xs text-slate-400">略過行</dt><dd class="font-bold">{{ parsed.stats.skipped_row_count }}</dd></div>
                             <div class="border p-2"><dt class="text-xs text-slate-400">上傳分塊</dt><dd class="font-bold">{{ transfer?.chunks.length || '…' }}</dd></div>
                         </dl>
-                        <details v-if="parsed.warnings.length" class="mt-3 border-l-4 border-amber-500 bg-amber-50 p-2 text-xs dark:bg-amber-950/20">
-                            <summary class="cursor-pointer font-bold">{{ parsed.warnings.length }} 項提示</summary>
-                            <ul class="mt-2 max-h-40 list-disc overflow-auto pl-5"><li v-for="warning in parsed.warnings" :key="warning">{{ warning }}</li></ul>
-                        </details>
-                        <div class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                        <p v-if="!parsed.rows.length" class="mt-3 text-sm text-slate-500">沒有可發佈的讀音</p>
+                        <div v-if="parsed.rows.length" class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
                             <input v-model="validationQuery" type="search" placeholder="輸入漢字篩選驗證條目"
                                 class="min-w-0 flex-1 border-2 border-slate-200 p-2 text-sm outline-none focus:border-accent dark:border-slate-700 dark:bg-slate-900" />
                             <span class="text-xs text-slate-400">
@@ -720,7 +766,7 @@ onMounted(load)
                                 <template v-else>顯示前 {{ Math.min(validationPreview.total, validationPreview.limit) }}／{{ validationPreview.total }} 行</template>
                             </span>
                         </div>
-                        <div class="mt-3 max-h-72 overflow-auto border">
+                        <div v-if="parsed.rows.length" class="mt-3 max-h-72 overflow-auto border">
                             <table class="w-full min-w-[720px] text-xs">
                                 <thead class="sticky top-0 bg-slate-100 dark:bg-slate-900"><tr><th class="p-2">字</th><th>J++</th><th>IPA</th><th>釋義</th><th>Excel 行</th></tr></thead>
                                 <tbody>
@@ -733,14 +779,19 @@ onMounted(load)
                 </div>
                 <div class="border border-slate-200 bg-white/80 p-4 dark:border-slate-700 dark:bg-slate-800/80">
                     <label class="mb-3 block text-sm">
-                        <input v-model="rebuildAfterPublish" type="checkbox" :disabled="forcePhonologyRebuild" />
+                        <input v-model="rebuildAfterPublish" type="checkbox" :disabled="busy || forcePhonologyRebuild" />
                         發佈成功後立即重建音系<span v-if="forcePhonologyRebuild" class="ml-1 text-xs text-slate-400">（編纂者固定啟用）</span>
                     </label>
-                    <button :disabled="busy || !parsed || !transfer" @click="publishWorkbook"
+                    <button :disabled="busy || previewIsStale || !transfer" @click="publishWorkbook"
                         class="w-full bg-slate-900 px-4 py-3 text-sm font-bold text-white hover:bg-accent disabled:opacity-40 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-accent dark:hover:text-white">
                         斷點上傳並發佈
                     </button>
-                    <p class="mt-2 text-xs leading-relaxed text-slate-400">發佈使用單一資料庫交易；斷線或驗證失敗不會留下半張新字表。再次按下可續傳已完成分塊。</p>
+                    <p class="mt-2 text-xs text-slate-400">{{ previewIsStale ? '請重新解析' : '支持續傳' }}</p>
+                </div>
+                <div v-if="conversionOutput" class="border border-slate-200 bg-white/80 p-4 dark:border-slate-700 dark:bg-slate-800/80">
+                    <h3 id="common-import-conversion-output" class="border-l-4 border-accent pl-2 text-sm font-bold">轉換輸出（{{ parsed.diagnostics.length }}）</h3>
+                    <pre tabindex="0" aria-labelledby="common-import-conversion-output"
+                        class="mt-3 max-h-[32rem] overflow-auto whitespace-pre border border-slate-200 p-3 text-xs leading-relaxed dark:border-slate-700">{{ conversionOutput }}</pre>
                 </div>
             </div>
         </div>

@@ -382,6 +382,10 @@ function pairReadings(prons, ipas) {
     }))
 }
 
+function readingSources(group, index) {
+    return group.readingSources?.[index] || group.sourceRows
+}
+
 function mergeDuplicateGroups(groups) {
     if (groups.length < 2) return groups
     const merged = groups.map(group => ({
@@ -391,9 +395,9 @@ function mergeDuplicateGroups(groups) {
         sourceRows: [...group.sourceRows],
     }))
     for (let i = 0; i < merged.length - 1; i += 1) {
-        if (!merged[i].prons.length) continue
+        if (!merged[i]?.prons.length) continue
         for (let j = i + 1; j < merged.length; j += 1) {
-            if (!merged[j].prons.length) continue
+            if (!merged[j]?.prons.length) continue
             const left = merged[i]
             const right = merged[j]
             const overlaps = left.prons.some(pron => right.prons.includes(pron))
@@ -409,107 +413,119 @@ function mergeDuplicateGroups(groups) {
                 mean = `${left.mean}${right.mean}`
             }
             const readings = []
-            const seenReadings = new Set()
+            const seenReadings = new Map()
             for (const reading of [
-                ...pairReadings(left.prons, left.ipas),
-                ...pairReadings(right.prons, right.ipas),
+                ...pairReadings(left.prons, left.ipas).map((value, index) => ({ ...value, sources: readingSources(left, index) })),
+                ...pairReadings(right.prons, right.ipas).map((value, index) => ({ ...value, sources: readingSources(right, index) })),
             ]) {
                 const key = `${reading.pron}\u001f${reading.ipa}`
-                if (seenReadings.has(key)) continue
-                const incomplete = readings.findIndex(candidate =>
-                    candidate.pron === reading.pron && !candidate.ipa && reading.ipa
+                const duplicate = seenReadings.get(key) || readings.find(candidate =>
+                    candidate.pron === reading.pron && Boolean(candidate.ipa) !== Boolean(reading.ipa)
                 )
-                if (incomplete >= 0) {
-                    seenReadings.delete(`${readings[incomplete].pron}\u001f`)
-                    readings[incomplete] = reading
-                    seenReadings.add(key)
+                if (duplicate) {
+                    duplicate.sources = [...new Set([...duplicate.sources, ...reading.sources])].sort((a, b) => a - b)
+                    if (reading.ipa && !duplicate.ipa) {
+                        seenReadings.delete(`${duplicate.pron}\u001f`)
+                        duplicate.ipa = reading.ipa
+                        seenReadings.set(key, duplicate)
+                    }
                     continue
                 }
-                if (!reading.ipa && readings.some(candidate =>
-                    candidate.pron === reading.pron && candidate.ipa
-                )) continue
-                seenReadings.add(key)
+                seenReadings.set(key, reading)
                 readings.push(reading)
             }
             merged[i] = {
                 ...left,
                 prons: readings.map(reading => reading.pron),
                 ipas: readings.map(reading => reading.ipa),
+                readingSources: readings.map(reading => reading.sources),
                 mean,
                 sourceRows: [...new Set([...left.sourceRows, ...right.sourceRows])].sort((a, b) => a - b),
             }
-            merged[j].prons = []
+            merged[j] = null
         }
     }
-    return merged.filter(group => group.prons.length)
+    return merged.filter(Boolean)
 }
 
-function normalizeGroups(entries, rules, hasJpp, hasIpa, warnings) {
-    for (const entry of entries) {
-        for (const group of entry.groups) {
-            try {
-                if (hasJpp && !hasIpa) {
-                    const transformed = group.prons
-                        .map(splitJpp)
-                        .sort((a, b) => `${a.nuclei}${a.coda}`.localeCompare(`${b.nuclei}${b.coda}`))
-                        .map(parts => {
-                            const normalized = pronTranslate(rules.j2j, parts, null)
-                            const checked = ['p', 't', 'k', 'h'].includes(parts.coda)
-                            const tone = toneTranslate(rules.toneJ2j, checked, parts.tone, true)
-                            const ipaTone = toneTranslate(rules.toneJ2i, checked, tone)
-                            const ipa = pronTranslate(rules.j2i, normalized, 'ipa')
-                            return {
-                                pron: `${normalized.initial}${normalized.nuclei}${normalized.coda}${tone}`,
-                                ipa: `${ipa.initial}${ipa.nuclei}${ipa.coda}${ipaTone}`,
-                            }
-                        })
-                    group.prons = transformed.map(value => value.pron)
-                    group.ipas = transformed.map(value => value.ipa)
-                } else if (hasJpp && hasIpa) {
-                    const transformed = pairReadings(group.prons, group.ipas)
-                        .map(reading => {
-                            if (!reading.pron) throw new Error('J++ 讀音爲空')
-                            const parts = splitJpp(reading.pron)
-                            if (!parts.nuclei) throw new Error(`J++ 韻核不存在：${reading.pron}`)
-                            const normalized = pronTranslate(rules.j2j, parts, null)
-                            const checked = ['p', 't', 'k', 'h'].includes(parts.coda)
-                            const tone = toneTranslate(rules.toneJ2j, checked, parts.tone, true)
-                            return {
-                                pron: `${normalized.initial}${normalized.nuclei}${normalized.coda}${tone}`,
-                                ipa: reading.ipa,
-                            }
-                        })
-                        .sort((a, b) => {
-                            const left = splitJpp(a.pron)
-                            const right = splitJpp(b.pron)
-                            return `${left.nuclei}${left.coda}`.localeCompare(`${right.nuclei}${right.coda}`)
-                        })
-                    group.prons = transformed.map(value => value.pron)
-                    group.ipas = transformed.map(value => value.ipa)
-                } else if (hasIpa) {
-                    const transformed = group.ipas
-                        .map(splitIpa)
-                        .sort((a, b) => `${a.nuclei}${a.coda}`.localeCompare(`${b.nuclei}${b.coda}`))
-                        .map(parts => {
-                            const normalized = pronTranslate(rules.i2i, parts, null)
-                            const jpp = pronTranslate(rules.i2j, normalized, 'jpp')
-                            const checked = ['p', 't', 'k', 'ʔ'].includes(parts.coda)
-                            const tone = toneTranslate(rules.toneI2j, checked, parts.tone)
-                            return {
-                                pron: `${jpp.initial}${jpp.nuclei}${jpp.coda}${tone}`,
-                                ipa: `${normalized.initial}${normalized.nuclei}${normalized.coda}${parts.tone}`,
-                            }
-                        })
-                    group.prons = transformed.map(value => value.pron)
-                    group.ipas = transformed.map(value => value.ipa)
-                }
-            } catch (error) {
-                warnings.push(`第 ${group.sourceRows[0]} 行「${entry.chara}」未能轉寫：${error.message}`)
-                if (!group.prons.length) group.prons = Array.from({ length: group.ipas.length }, () => '')
-                if (!group.ipas.length) group.ipas = Array.from({ length: group.prons.length }, () => '')
-            }
+function normalizeReading(reading, rules, hasJpp, hasIpa) {
+    if (hasJpp) {
+        const parts = splitJpp(reading.pron)
+        if (hasIpa && !parts.nuclei) {
+            throw new Error(reading.pron ? `J++ 韻核不存在：${reading.pron}` : 'J++ 讀音爲空')
+        }
+        const normalized = pronTranslate(rules.j2j, parts, null)
+        const checked = isCheckedCoda(parts.coda)
+        const tone = toneTranslate(rules.toneJ2j, checked, parts.tone, true)
+        const pron = `${normalized.initial}${normalized.nuclei}${normalized.coda}${tone}`
+        if (hasIpa) {
+            const { nuclei, coda } = splitJpp(pron)
+            return { pron, ipa: reading.ipa, sortKey: nuclei + coda }
+        }
+        const ipaTone = toneTranslate(rules.toneJ2i, checked, tone)
+        const ipa = pronTranslate(rules.j2i, normalized, 'ipa')
+        return {
+            pron,
+            ipa: `${ipa.initial}${ipa.nuclei}${ipa.coda}${ipaTone}`,
+            sortKey: parts.nuclei + parts.coda,
         }
     }
+
+    const parts = splitIpa(reading.ipa)
+    const normalized = pronTranslate(rules.i2i, parts, null)
+    const jpp = pronTranslate(rules.i2j, normalized, 'jpp')
+    const tone = toneTranslate(rules.toneI2j, isCheckedCoda(parts.coda, true), parts.tone)
+    return {
+        pron: `${jpp.initial}${jpp.nuclei}${jpp.coda}${tone}`,
+        ipa: `${normalized.initial}${normalized.nuclei}${normalized.coda}${parts.tone}`,
+        sortKey: parts.nuclei + parts.coda,
+    }
+}
+
+function convertGroupReadings(group, rules, hasJpp, hasIpa, chara, diagnostics) {
+    let count = Math.max(group.prons.length, group.ipas.length)
+    if (rules && !hasJpp) count = group.ipas.length
+    const readings = rules && hasJpp && hasIpa
+        ? pairReadings(group.prons, group.ipas)
+        : Array.from({ length: count }, (_, index) => ({
+            pron: group.prons[index] || '',
+            ipa: group.ipas[index] || '',
+        }))
+
+    const converted = []
+    for (const [index, reading] of readings.entries()) {
+        const sources = readingSources(group, index)
+        let message = ''
+        let value = reading
+        if (rules) {
+            try {
+                value = normalizeReading(reading, rules, hasJpp, hasIpa)
+            } catch (error) {
+                message = error.message
+            }
+        }
+        try {
+            const parts = hasJpp || value.pron ? validateJppSyllable(value.pron) : splitIpa(value.ipa)
+            converted.push({ ...value, ...parts, sources })
+            if (message) message += '；已保留原讀音'
+        } catch (error) {
+            message = message && message !== error.message
+                ? `${message}；已略過（${error.message}）`
+                : `${error.message}；已略過`
+        }
+        if (message) {
+            const input = reading.pron || reading.ipa
+            diagnostics.push({
+                row: sources[0],
+                message: `${sources.join('、')} ${chara}(${input}) ${message}`,
+            })
+        }
+    }
+    if (rules) {
+        converted.sort((left, right) => (left.sortKey ?? left.nuclei + left.coda)
+            .localeCompare(right.sortKey ?? right.nuclei + right.coda))
+    }
+    return converted
 }
 
 function applyLegacyS2t(entries, keepCollision, convertMeanings) {
@@ -534,11 +550,11 @@ function applyLegacyS2t(entries, keepCollision, convertMeanings) {
     }
 }
 
-function parseCharacter(value, rowNumber, warnings) {
+function parseCharacter(value, rowNumber, diagnostics) {
     let chara = cleanCell(value).replaceAll('？', '')
     const chars = Array.from(chara)
     if (chars.length > 1) {
-        warnings.push(`第 ${rowNumber} 行字頭含多字，已取「${chars[0]}」`)
+        diagnostics.push({ row: rowNumber, message: `${rowNumber} 字頭多字；取「${chars[0]}」` })
         chara = chars[0]
     }
     return chara
@@ -582,7 +598,7 @@ export function validateJppSyllable(raw) {
 }
 
 export function convertGrid(rows, config, ruleBundle) {
-    const warnings = []
+    const diagnostics = []
     const entries = []
     const index = new Map()
     const separator = config.separator || '/'
@@ -596,28 +612,21 @@ export function convertGrid(rows, config, ruleBundle) {
     if (charColumn == null || (!hasJpp && !hasIpa)) {
         throw new Error('字頭欄及 J++/IPA 至少一組讀音欄必須填寫')
     }
-    let skippedRows = 0
     const startRow = Math.max(2, Number(config.startRow || 2))
     for (let indexInSheet = startRow - 1; indexInSheet < rows.length; indexInSheet += 1) {
         const row = rows[indexInSheet] || []
         const sourceRow = indexInSheet + 1
-        const chara = parseCharacter(row[charColumn], sourceRow, warnings)
-        if (!chara || chara === '□') {
-            skippedRows += 1
-            continue
-        }
+        const chara = parseCharacter(row[charColumn], sourceRow, diagnostics)
+        if (!chara || chara === '□') continue
         const meaning = parseMeaning(meaningColumns.map(column => row[column]))
         const ipaResult = readSyllables(ipaColumns.map(column => row[column]), separator)
         const pronMain = readSyllables(pronColumns.map(column => row[column]), separator)
         const pronSecondary = readSyllables(secondaryPronColumns.map(column => row[column]), separator)
         if (!ipaResult.valid || !pronMain.valid || !pronSecondary.valid) {
-            warnings.push(`第 ${sourceRow} 行分隔符數目不匹配`)
+            diagnostics.push({ row: sourceRow, message: `${sourceRow} ${chara} 分隔符數目不匹配` })
         }
         const prons = [...pronMain.values, ...pronSecondary.values]
-        if (!prons.length && !ipaResult.values.length) {
-            skippedRows += 1
-            continue
-        }
+        if (!prons.length && !ipaResult.values.length) continue
         const group = { prons, ipas: ipaResult.values, mean: meaning, sourceRows: [sourceRow] }
         if (!index.has(chara)) {
             index.set(chara, entries.length)
@@ -626,74 +635,48 @@ export function convertGrid(rows, config, ruleBundle) {
             entries[index.get(chara)].groups.push(group)
         }
     }
+    const rules = config.ignoreNormalization ? null : selectRules(ruleBundle, config)
     for (const entry of entries) {
         if (hasJpp) entry.groups = mergeDuplicateGroups(entry.groups)
+        for (const group of entry.groups) {
+            group.readings = convertGroupReadings(group, rules, hasJpp, hasIpa, entry.chara, diagnostics)
+        }
+        entry.groups = entry.groups.filter(group => group.readings.length)
     }
-    if (!config.ignoreNormalization) {
-        const rules = selectRules(ruleBundle, config)
-        normalizeGroups(entries, rules, hasJpp, hasIpa, warnings)
-    }
+    const convertedEntries = entries.filter(entry => entry.groups.length)
     if (config.s2tMode !== 'off') {
-        applyLegacyS2t(entries, Boolean(config.keepS2tCollision), Boolean(config.convertMeanings))
+        applyLegacyS2t(convertedEntries, Boolean(config.keepS2tCollision), Boolean(config.convertMeanings))
     }
     if (config.removeRedundantMeaning) {
-        for (const entry of entries) {
+        for (const entry of convertedEntries) {
             if (entry.groups.length === 1) entry.groups[0].mean = ''
         }
     }
 
     const output = []
+    const includedRows = new Set()
     let displayOrder = 1
-    for (const entry of entries) {
-        if (entry.skippedByS2t) {
-            skippedRows += entry.groups.reduce((sum, group) => sum + group.sourceRows.length, 0)
-            continue
-        }
+    for (const entry of convertedEntries) {
+        if (entry.skippedByS2t) continue
         const groups = config.sortPronunciations
-            ? [...entry.groups].sort((a, b) => (a.prons[0] || '').localeCompare(b.prons[0] || ''))
+            ? [...entry.groups].sort((a, b) => a.readings[0].pron.localeCompare(b.readings[0].pron))
             : entry.groups
         let altGroup = 1
         for (const group of groups) {
-            const count = Math.max(group.prons.length, group.ipas.length)
-            for (let item = 0; item < count; item += 1) {
-                const rawPron = group.prons[item] || ''
-                const rawIpa = group.ipas[item] || ''
-                let initial = ''
-                let nuclei = ''
-                let coda = ''
-                let tone = ''
-                if (hasJpp || rawPron) {
-                    try {
-                        const pron = validateJppSyllable(rawPron)
-                        initial = pron.initial
-                        nuclei = pron.nuclei
-                        coda = pron.coda
-                        tone = pron.tone
-                    } catch (err) {
-                        const sourceRow = group.sourceRows[0] || null
-                        throw new Error(
-                            `第 ${sourceRow || '未知'} 行「${entry.chara}」的 J++ 未能解析出韻核：${err.message}`
-                        )
-                    }
-                } else if (hasIpa) {
-                    const ipaParts = splitIpa(rawIpa)
-                    initial = ipaParts.initial
-                    nuclei = ipaParts.nuclei
-                    coda = ipaParts.coda
-                    tone = ipaParts.tone
-                }
+            for (const reading of group.readings) {
+                for (const source of reading.sources) includedRows.add(source)
                 output.push({
                     row_no: output.length + 1,
                     display_order: displayOrder,
                     chara: entry.chara,
-                    initial,
-                    nuclei,
-                    coda,
-                    tone,
-                    ipa: rawIpa,
+                    initial: reading.initial,
+                    nuclei: reading.nuclei,
+                    coda: reading.coda,
+                    tone: reading.tone,
+                    ipa: reading.ipa,
                     note: group.mean,
-                    alt_group: count === 1 ? null : altGroup,
-                    source_row: group.sourceRows[0] || null,
+                    alt_group: group.readings.length === 1 ? null : altGroup,
+                    source_row: group.sourceRows[0],
                 })
                 displayOrder += 1
             }
@@ -709,13 +692,13 @@ export function convertGrid(rows, config, ruleBundle) {
     ))
     return {
         rows: output,
-        warnings: warnings.slice(0, 500),
+        diagnostics,
         stats: {
             entry_count: output.length,
             character_count: characters.size,
             syllable_count: syllables.size,
             toneless_syllable_count: toneless.size,
-            skipped_row_count: skippedRows,
+            skipped_row_count: Math.max(0, rows.length - startRow + 1) - includedRows.size,
         },
     }
 }

@@ -192,6 +192,7 @@ try {
                 'max_rows' => JYUTDICT_IMPORT_MAX_ROWS,
                 'max_columns' => 256,
                 'max_compressed_chunk_bytes' => JYUTDICT_IMPORT_MAX_COMPRESSED_CHUNK,
+                'max_uncompressed_chunk_bytes' => JYUTDICT_IMPORT_MAX_UNCOMPRESSED_CHUNK,
                 'recommended_chunk_rows' => 750,
             ],
         ]);

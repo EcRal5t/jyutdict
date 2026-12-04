@@ -24,29 +24,30 @@ export async function sha256Hex(value) {
     return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
-export async function gzipText(text) {
+async function gzipBytes(bytes) {
     if (typeof CompressionStream === 'undefined') {
         throw new Error('目前瀏覽器不支援 CompressionStream，請改用最新版本的 Chrome、Edge 或 Firefox')
     }
-    const stream = new Blob([encoder.encode(text)]).stream()
+    const stream = new Blob([bytes]).stream()
         .pipeThrough(new CompressionStream('gzip'))
     return new Blob([await new Response(stream).arrayBuffer()], { type: 'application/gzip' })
 }
 
-export async function prepareImportTransfer(rows, chunkRows = 750, maxCompressedBytes = 1048576) {
-    const ndjson = canonicalRowsNdjson(rows)
+export async function prepareImportTransfer(rows, chunkRows = 750, maxCompressedBytes = 1048576, maxUncompressedBytes = 4194304) {
+    const ndjson = encoder.encode(canonicalRowsNdjson(rows))
     const contentHash = await sha256Hex(ndjson)
     const chunks = []
     async function appendChunk(rowsInChunk) {
-        const payload = await gzipText(canonicalRowsNdjson(rowsInChunk))
-        if (payload.size > maxCompressedBytes && rowsInChunk.length > 1) {
+        const bytes = rowsInChunk === rows ? ndjson : encoder.encode(canonicalRowsNdjson(rowsInChunk))
+        const payload = bytes.byteLength <= maxUncompressedBytes ? await gzipBytes(bytes) : null
+        if ((!payload || payload.size > maxCompressedBytes) && rowsInChunk.length > 1) {
             const middle = Math.ceil(rowsInChunk.length / 2)
             await appendChunk(rowsInChunk.slice(0, middle))
             await appendChunk(rowsInChunk.slice(middle))
             return
         }
-        if (payload.size > maxCompressedBytes) {
-            throw new Error(`第 ${rowsInChunk[0].source_row || rowsInChunk[0].row_no} 行壓縮後仍超過伺服器分塊上限`)
+        if (!payload || payload.size > maxCompressedBytes) {
+            throw new Error(`第 ${rowsInChunk[0].source_row || rowsInChunk[0].row_no} 行壓縮${payload ? '後' : '前'}超過分塊上限`)
         }
         chunks.push({
             number: chunks.length,
@@ -56,16 +57,16 @@ export async function prepareImportTransfer(rows, chunkRows = 750, maxCompressed
         })
     }
     for (let start = 0; start < rows.length; start += chunkRows) {
-        await appendChunk(rows.slice(start, start + chunkRows))
+        await appendChunk(rows.length <= chunkRows ? rows : rows.slice(start, start + chunkRows))
     }
-    return { contentHash, chunks, uncompressedBytes: encoder.encode(ndjson).byteLength }
+    return { contentHash, chunks, uncompressedBytes: ndjson.byteLength }
 }
 
 export async function prepareJsonGzip(payload) {
-    const text = JSON.stringify(payload)
+    const bytes = encoder.encode(JSON.stringify(payload))
     return {
-        payload: await gzipText(text),
-        hash: await sha256Hex(text),
-        uncompressedBytes: encoder.encode(text).byteLength,
+        payload: await gzipBytes(bytes),
+        hash: await sha256Hex(bytes),
+        uncompressedBytes: bytes.byteLength,
     }
 }
