@@ -14,3 +14,14 @@ define('COMMON_ENTRIES_READ_MODE', 'legacy');
  * Must be writable by PHP and outside the document root, e.g. on the /data disk.
  */
 define('DIALECT_MAP_STORAGE_DIR', '/data/jyutdict/dialect-map');
+
+/**
+ * Local checkout of the CC BY-SA 4.0 open-data Git repository (JyutdictOpenData).
+ * Leave empty to disable automatic commits on publish.
+ */
+define('OPEN_DATA_REPO_DIR', '');
+define('OPEN_DATA_GIT_BIN', 'git');
+define('OPEN_DATA_GIT_AUTHOR_NAME', 'Jyutdict Bot');
+define('OPEN_DATA_GIT_AUTHOR_EMAIL', 'bot@jyutdict.org');
+// Optional named remote for publishing to its main branch. Empty commits locally.
+define('OPEN_DATA_PUSH_REMOTE', '');
