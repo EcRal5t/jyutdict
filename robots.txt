@@ -1,6 +1,15 @@
 # 泛粵大典 robots.txt
 # https://jyutdict.org
 
+# Anthropic
+User-agent: ClaudeBot
+User-agent: Claude-SearchBot
+User-agent: Claude-User
+User-agent: Claude-Agent
+User-agent: Claude-Web
+User-agent: anthropic-ai
+Disallow: /
+
 User-agent: *
 # 允許所有公開內容
 Allow: /
@@ -14,7 +23,6 @@ Disallow: /frontend/
 Disallow: /node_modules/
 
 # Keep public data APIs and JavaScript readable for rendering.
-# Search engines and AI crawlers may read public pages under this same policy.
 # Private pages return noindex; do not block them here so crawlers can see it.
 
 # Sitemap
