@@ -32,6 +32,11 @@ Options -MultiViews
 <IfModule mod_rewrite.c>
   RewriteEngine On
 
+  # 拒絕 Anthropic 爬蟲及代理，保留 robots.txt 供讀取
+  RewriteCond %{REQUEST_URI} !^/robots\.txt$
+  RewriteCond %{HTTP_USER_AGENT} (^|[^a-z0-9_-])(ClaudeBot|Claude-SearchBot|Claude-User|Claude-Agent|Claude-Web|anthropic-ai)([^a-z0-9_-]|$) [NC]
+  RewriteRule ^ - [F,L]
+
   # ============================================
   # 安全防護：優先阻止敏感文件
   # ============================================
